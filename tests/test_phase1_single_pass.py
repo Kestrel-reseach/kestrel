@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.run_phase1_validation import group_breakdown, summarize, wilson_ci
 from scripts.train_phase1_grpo import build_rows, make_reward_fn, sha256_file
 
 from kestrel.early_exit import EarlyExitDecision, TokenEarlyExit, select_threshold
@@ -155,3 +156,40 @@ def test_sha256_file_is_stable(tmp_path: Path) -> None:
     path.write_text('{"a": 1}\n', encoding="utf-8")
     assert sha256_file(path) == sha256_file(path)
     assert len(sha256_file(path)) == 64
+
+
+def test_validation_summary_is_privacy_clean() -> None:
+    records = [
+        {
+            "item_id": "math_val_0001",
+            "group": "math",
+            "correct": True,
+            "truncated": False,
+            "net_energy_joules": 100.0,
+            "wall_time_ms": 500.0,
+            "nvml_process_vram_mb": 1246.0,
+        },
+        {
+            "item_id": "math_val_0002",
+            "group": "math",
+            "correct": False,
+            "truncated": True,
+            "net_energy_joules": 50.0,
+            "wall_time_ms": 1000.0,
+            "nvml_process_vram_mb": 1246.0,
+        },
+    ]
+    summary = summarize(records)
+    assert summary["correct"] == 1
+    assert summary["accuracy_pct"] == 50.0
+    assert summary["net_joules_per_correct"] == 150.0
+    assert summary["truncated"] == 1
+    assert summary["nvml_vram_mb"] == 1246.0
+    assert summary["latency_p95_ms"] == 1000.0
+    assert "item_id" not in json.dumps(summary)
+    assert group_breakdown(records)["math"]["items"] == 2
+
+
+def test_wilson_interval_contains_observed_rate() -> None:
+    lo, hi = wilson_ci(40, 100)
+    assert lo < 40.0 < hi
