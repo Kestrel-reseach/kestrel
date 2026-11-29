@@ -7,8 +7,14 @@ from pathlib import Path
 
 import pytest
 
+from scripts.run_phase1_early_exit import (
+    calibration_split,
+    find_final_norm,
+    paired_summary,
+)
 from scripts.run_phase1_validation import (
     group_breakdown,
+    load_items_for_groups,
     maybe_merge,
     summarize,
     wilson_ci,
@@ -210,3 +216,58 @@ def test_maybe_merge_requires_method_only_when_requested() -> None:
     assert maybe_merge(model, True) == "merged"
     with pytest.raises(RuntimeError, match="merge_and_unload"):
         maybe_merge(object(), True)
+
+
+def test_calibration_split_is_deterministic_and_disjoint() -> None:
+    items = [{"item_id": f"math_val_{i:04d}", "group": "math"} for i in range(100)]
+    cal_a, eval_a = calibration_split(items, 0.25)
+    cal_b, eval_b = calibration_split(items, 0.25)
+    assert [i["item_id"] for i in cal_a] == [i["item_id"] for i in cal_b]
+    assert [i["item_id"] for i in eval_a] == [i["item_id"] for i in eval_b]
+    assert not {i["item_id"] for i in cal_a} & {i["item_id"] for i in eval_a}
+    assert len(cal_a) + len(eval_a) == len(items)
+
+
+def test_paired_summary_reports_deltas() -> None:
+    def rec(correct: bool, tokens: int, energy: float) -> dict:
+        return {
+            "item_id": "x",
+            "group": "math",
+            "correct": correct,
+            "tokens_generated": tokens,
+            "truncated": False,
+            "wall_time_ms": 100.0,
+            "net_energy_joules": energy,
+            "nvml_process_vram_mb": 1324.0,
+        }
+
+    summary = paired_summary(
+        [rec(True, 100, 50.0), rec(False, 100, 50.0)],
+        [rec(True, 40, 30.0), rec(False, 60, 40.0)],
+    )
+    assert summary["delta_accuracy_pp"] == 0.0
+    assert summary["tokens_saved"] == 100
+    assert summary["delta_joules_per_correct"] == -30.0
+
+
+def test_find_final_norm_prefers_last_candidate() -> None:
+    first, last = object(), object()
+
+    class FakeModel:
+        def named_modules(self):
+            return [("model.layers.0.input_layernorm", first), ("model.norm", last)]
+
+    assert find_final_norm(FakeModel()) is last
+
+
+def test_load_items_for_groups_reads_split_directory(tmp_path: Path) -> None:
+    (tmp_path / "math.jsonl").write_text(
+        json.dumps({"item_id": "m1", "group": "math", "target": "5"}) + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "science_mcq.jsonl").write_text(
+        json.dumps({"item_id": "s1", "group": "science_mcq", "target": "A"}) + "\n",
+        encoding="utf-8",
+    )
+    items = load_items_for_groups(tmp_path, ("math", "science_mcq"))
+    assert [item["item_id"] for item in items] == ["m1", "s1"]
