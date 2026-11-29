@@ -7,7 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from scripts.run_phase1_validation import group_breakdown, summarize, wilson_ci
+from scripts.run_phase1_validation import (
+    group_breakdown,
+    maybe_merge,
+    summarize,
+    wilson_ci,
+)
 from scripts.train_phase1_grpo import build_rows, make_reward_fn, sha256_file
 
 from kestrel.early_exit import EarlyExitDecision, TokenEarlyExit, select_threshold
@@ -193,3 +198,15 @@ def test_validation_summary_is_privacy_clean() -> None:
 def test_wilson_interval_contains_observed_rate() -> None:
     lo, hi = wilson_ci(40, 100)
     assert lo < 40.0 < hi
+
+
+def test_maybe_merge_requires_method_only_when_requested() -> None:
+    class FakeModel:
+        def merge_and_unload(self) -> str:
+            return "merged"
+
+    model = FakeModel()
+    assert maybe_merge(model, False) is model
+    assert maybe_merge(model, True) == "merged"
+    with pytest.raises(RuntimeError, match="merge_and_unload"):
+        maybe_merge(object(), True)

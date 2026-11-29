@@ -99,6 +99,15 @@ def group_breakdown(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def maybe_merge(model: Any, merge: bool) -> Any:
+    """Merge a LoRA adapter into its base when requested."""
+    if not merge:
+        return model
+    if not hasattr(model, "merge_and_unload"):
+        raise RuntimeError("loaded model has no merge_and_unload method")
+    return model.merge_and_unload()
+
+
 def _git_rev(path: Path) -> str:
     import subprocess
 
@@ -124,6 +133,11 @@ def main() -> None:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=20260102)
     parser.add_argument("--limit-per-group", type=int, default=None)
+    parser.add_argument(
+        "--merge-adapter",
+        action="store_true",
+        help="Merge the LoRA adapter into the base before measuring (no retraining).",
+    )
     args = parser.parse_args()
 
     import torch
@@ -169,7 +183,10 @@ def main() -> None:
         device_map=args.device,
         local_files_only=True,
     )
-    model = PeftModel.from_pretrained(base, str(args.adapter_dir)).eval()
+    model = maybe_merge(
+        PeftModel.from_pretrained(base, str(args.adapter_dir)).eval(),
+        args.merge_adapter,
+    )
     _ = model.generate(
         torch.tensor([[100, 200]], device=model.device), max_new_tokens=2
     )
@@ -229,6 +246,7 @@ def main() -> None:
         "energy_label": ENERGY_LABEL,
         "split": "validation_checkable",
         "adapter_dir": str(args.adapter_dir),
+        "adapter_merged": args.merge_adapter,
         "git_commit": _git_rev(REPO_ROOT),
         "seed": args.seed,
         "config": {
