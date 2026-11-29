@@ -191,6 +191,10 @@ def main() -> None:
         torch.tensor([[100, 200]], device=model.device), max_new_tokens=2
     )
     torch.cuda.synchronize()
+    # merge_and_unload() can leave temporary dequantize/requantize buffers in
+    # the allocator; release them before reading NVML process memory.
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize()
     vram_mb = float(get_vram_breakdown_mb().get("nvml_process_used_mb") or 1416.0)
 
     records: list[dict[str, Any]] = []
@@ -247,6 +251,7 @@ def main() -> None:
         "split": "validation_checkable",
         "adapter_dir": str(args.adapter_dir),
         "adapter_merged": args.merge_adapter,
+        "vram_read_after_empty_cache": True,
         "git_commit": _git_rev(REPO_ROOT),
         "seed": args.seed,
         "config": {
