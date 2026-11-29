@@ -129,8 +129,9 @@ def main() -> None:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
-    from energy.harness import get_vram_breakdown_mb, read_gpu_energy_mj
+    from energy.harness import read_gpu_energy_mj
     from evaluation.extractors import extract_answer_for_group
+    from evaluation.metrics import get_vram_breakdown_mb
     from evaluation.prompts import format_prompt_for_model
 
     if not args.adapter_dir.is_dir():
