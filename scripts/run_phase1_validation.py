@@ -99,6 +99,27 @@ def group_breakdown(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def load_items_for_groups(
+    suite_dir: Path,
+    groups: tuple[str, ...],
+    limit_per_group: int | None = None,
+) -> list[dict[str, Any]]:
+    """Load checkable JSONL items from a suite split directory."""
+    paths = [suite_dir / f"{group}.jsonl" for group in groups]
+    missing = [str(path) for path in paths if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing suite files: {missing}")
+    items: list[dict[str, Any]] = []
+    for path, group in zip(paths, groups):
+        group_items = load_train_items(path, groups=(group,))
+        if limit_per_group:
+            group_items = group_items[:limit_per_group]
+        items.extend(group_items)
+    if not items:
+        raise RuntimeError("No checkable items found")
+    return items
+
+
 def maybe_merge(model: Any, merge: bool) -> Any:
     """Merge a LoRA adapter into its base when requested."""
     if not merge:
