@@ -123,6 +123,7 @@ def main() -> None:
         AutoTokenizer,
         BitsAndBytesConfig,
         StoppingCriteria,
+        StoppingCriteriaList,
     )
 
     from energy.harness import read_gpu_energy_mj
@@ -313,7 +314,9 @@ def main() -> None:
         )
         prompt_text, _, _ = format_prompt_for_model(item, tokenizer=tokenizer)
         prompt_len = int(tokenizer(prompt_text, return_tensors="pt").input_ids.shape[1])
-        criteria = VerifierStoppingCriteria(item, prompt_len, policy)
+        criteria = StoppingCriteriaList(
+            [VerifierStoppingCriteria(item, prompt_len, policy)]
+        )
         gated_records.append(generate(item, stopping_criteria=criteria))
 
     handle.remove()
