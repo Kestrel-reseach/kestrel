@@ -1,0 +1,77 @@
+"""Hardware-free tests for the Phase 2 code-constraint experiment."""
+
+from __future__ import annotations
+
+from scripts.run_phase2_code_constraints import (
+    code_prefill,
+    compile_preflight,
+    score_code,
+)
+
+
+def _extract_code(raw: str, entry_point: str | None) -> str:
+    return raw.strip()
+
+
+def test_code_prefill_adds_signature_only_when_prompt_has_no_stub() -> None:
+    public = {
+        "prompt": "Write a function to add two numbers.",
+        "metadata": {"entry_point": "add_numbers"},
+    }
+    synthetic = {
+        "prompt": "def add_numbers(a, b):\n    pass\n",
+        "metadata": {"entry_point": "add_numbers"},
+    }
+    assert code_prefill(public) == "```python\ndef add_numbers("
+    assert code_prefill(synthetic) == "```python\n"
+
+
+def test_compile_preflight_parses_public_code() -> None:
+    item = {
+        "prompt": "Write a function to add two numbers.",
+        "metadata": {"entry_point": "add_numbers"},
+    }
+    raw = "def add_numbers(a, b):\n    return a + b"
+    code, ok = compile_preflight(item, raw, _extract_code)
+    assert ok
+    assert code == raw
+
+
+def test_compile_preflight_rejects_broken_code() -> None:
+    item = {
+        "prompt": "Write a function to add two numbers.",
+        "metadata": {"entry_point": "add_numbers"},
+    }
+    _, ok = compile_preflight(
+        item, "def add_numbers(a, b)\n    return a + b", _extract_code
+    )
+    assert not ok
+
+
+def test_compile_preflight_prefixes_prompt_stub_like_sandbox() -> None:
+    item = {
+        "prompt": "def add_numbers(a, b):\n",
+        "metadata": {"entry_point": "add_numbers"},
+    }
+    body = "    return a + b"
+    code, ok = compile_preflight(item, body, _extract_code)
+    assert ok
+    assert code.startswith("def add_numbers(a, b):\n")
+
+
+def test_score_code_skips_extractor_when_code_cannot_parse() -> None:
+    item = {
+        "prompt": "Write a function to add two numbers.",
+        "metadata": {"entry_point": "add_numbers"},
+    }
+    calls: list[str] = []
+
+    def extract(item: dict, raw: str) -> tuple[str, bool]:
+        calls.append(raw)
+        return raw, True
+
+    correct, compile_ok, filtered = score_code(
+        item, "def add_numbers(a, b)\n    return a + b", extract, _extract_code
+    )
+    assert (correct, compile_ok, filtered) == (False, False, True)
+    assert calls == []
