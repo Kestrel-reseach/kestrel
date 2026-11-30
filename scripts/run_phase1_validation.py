@@ -21,6 +21,12 @@ for path in (REPO_ROOT, WORKSPACE_ROOT / "kestrel-eval"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
+from kestrel.code_constraints import (  # noqa: E402
+    code_prefill,
+    compile_summary,
+    full_completion,
+    score_code,
+)
 from kestrel.phase1_rewards import CHECKABLE_GROUPS, load_train_items  # noqa: E402
 
 MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
@@ -159,13 +165,21 @@ def main() -> None:
         action="store_true",
         help="Merge the LoRA adapter into the base before measuring (no retraining).",
     )
+    parser.add_argument(
+        "--code-constraint",
+        action="store_true",
+        help=(
+            "For code items only, prefill a fenced block and the entry_point "
+            "signature, with a compile preflight before frozen scoring."
+        ),
+    )
     args = parser.parse_args()
 
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
     from energy.harness import read_gpu_energy_mj
-    from evaluation.extractors import extract_answer_for_group
+    from evaluation.extractors import extract_answer_for_group, extract_code_solution
     from evaluation.metrics import get_vram_breakdown_mb
     from evaluation.prompts import format_prompt_for_model
 
@@ -222,7 +236,10 @@ def main() -> None:
     for idx, item in enumerate(items, 1):
         group = str(item["group"])
         cap = GROUP_CAPS[group]
-        prompt, _, _ = format_prompt_for_model(item, tokenizer=tokenizer)
+        base_prompt, _, _ = format_prompt_for_model(item, tokenizer=tokenizer)
+        constrained = args.code_constraint and group == "code"
+        prefill = code_prefill(item) if constrained else ""
+        prompt = base_prompt + prefill
         inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
         in_len = inputs.input_ids.shape[1]
         gen_kwargs: dict[str, Any] = {
@@ -246,8 +263,15 @@ def main() -> None:
         gross_j = max(0.0, (mj1 - mj0) / 1000.0)
         net_j = max(0.0, gross_j - IDLE_BASELINE_POWER_W * wall_ms / 1000.0)
         gen_len = int(out.shape[1] - in_len)
-        raw = tokenizer.decode(out[0, in_len:], skip_special_tokens=True).strip()
-        _, correct = extract_answer_for_group(item, raw)
+        generated = tokenizer.decode(out[0, in_len:], skip_special_tokens=True).strip()
+        raw = full_completion(prefill, generated)
+        if constrained:
+            correct, compile_ok, compile_filtered = score_code(
+                item, raw, extract_answer_for_group, extract_code_solution
+            )
+        else:
+            _, correct = extract_answer_for_group(item, raw)
+            compile_ok, compile_filtered = None, None
         records.append(
             {
                 "item_id": str(item["item_id"]),
@@ -259,6 +283,8 @@ def main() -> None:
                 "gross_energy_joules": round(gross_j, 4),
                 "net_energy_joules": round(net_j, 4),
                 "nvml_process_vram_mb": vram_mb,
+                "compile_ok": compile_ok,
+                "compile_filtered": compile_filtered,
             }
         )
         if idx % 100 == 0 or idx == len(items):
@@ -280,6 +306,7 @@ def main() -> None:
             "context_length": 2048,
             "group_caps": GROUP_CAPS,
             "items": len(items),
+            "code_constraint": args.code_constraint,
         },
         "systems": {"p1_grpo_single_pass": summarize(records)},
         "groups": group_breakdown(records),
@@ -288,6 +315,10 @@ def main() -> None:
             "locked-test use, no paired claim against B-LLM."
         ),
     }
+    if args.code_constraint:
+        report["compile"] = compile_summary(
+            [rec for rec in records if rec["group"] == "code"]
+        )
     out_path = args.out or (
         _private_dir() / "phase1_validation" / "validation_report.json"
     )

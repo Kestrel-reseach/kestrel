@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from kestrel.code_constraints import compile_preflight
 from scripts.run_phase2_code_constraints import (
     code_prefill,
-    compile_preflight,
     full_completion,
     score_code,
 )
@@ -77,6 +82,26 @@ def test_full_completion_restores_forced_prefill_before_scoring() -> None:
         item, full_completion(prefill, generated), lambda *_: ("", True), extract_fenced
     )
     assert restored == (True, True, False)
+
+
+def test_validation_runner_exposes_code_constraint_flag() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "run_phase1_validation.py"),
+            "--help",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--code-constraint" in proc.stdout
 
 
 def test_score_code_skips_extractor_when_code_cannot_parse() -> None:
