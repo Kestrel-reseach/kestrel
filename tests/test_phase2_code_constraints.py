@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.run_phase2_code_constraints import (
     code_prefill,
     compile_preflight,
+    full_completion,
     score_code,
 )
 
@@ -57,6 +58,25 @@ def test_compile_preflight_prefixes_prompt_stub_like_sandbox() -> None:
     code, ok = compile_preflight(item, body, _extract_code)
     assert ok
     assert code.startswith("def add_numbers(a, b):\n")
+
+
+def test_full_completion_restores_forced_prefill_before_scoring() -> None:
+    item = {
+        "prompt": "Write a function to add two numbers.",
+        "metadata": {"entry_point": "add_numbers"},
+    }
+    prefill = code_prefill(item)
+    generated = "a, b):\n    return a + b\n```"
+
+    def extract_fenced(raw: str, entry_point: str | None) -> str:
+        return raw.removeprefix("```python\n").removesuffix("```").strip()
+
+    broken = score_code(item, generated, lambda *_: ("", True), extract_fenced)
+    assert broken == (False, False, True)
+    restored = score_code(
+        item, full_completion(prefill, generated), lambda *_: ("", True), extract_fenced
+    )
+    assert restored == (True, True, False)
 
 
 def test_score_code_skips_extractor_when_code_cannot_parse() -> None:
