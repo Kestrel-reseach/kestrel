@@ -64,6 +64,11 @@ def code_prefill(item: dict[str, Any]) -> str:
     return "```python\n"
 
 
+def full_completion(prefill: str, generated: str) -> str:
+    """Restore the forced prefill before scoring the generated continuation."""
+    return f"{prefill}{generated}".strip()
+
+
 def compile_preflight(
     item: dict[str, Any],
     raw: str,
@@ -174,7 +179,7 @@ def main() -> None:
     torch.cuda.synchronize()
     vram_mb = float(get_vram_breakdown_mb().get("nvml_process_used_mb") or 0.0)
 
-    def generate(prompt: str) -> tuple[str, int, float, float]:
+    def generate(prompt: str, prefill: str = "") -> tuple[str, int, float, float]:
         inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
         in_len = int(inputs.input_ids.shape[1])
         torch.cuda.synchronize()
@@ -191,18 +196,24 @@ def main() -> None:
         wall_ms = (time.perf_counter() - t0) * 1000.0
         gross_j = max(0.0, (read_gpu_energy_mj() - mj0) / 1000.0)
         net_j = max(0.0, gross_j - IDLE_BASELINE_POWER_W * wall_ms / 1000.0)
-        raw = tokenizer.decode(out[0, in_len:], skip_special_tokens=True).strip()
-        return raw, int(out.shape[1] - in_len), wall_ms, net_j
+        generated = tokenizer.decode(out[0, in_len:], skip_special_tokens=True).strip()
+        return (
+            full_completion(prefill, generated),
+            int(out.shape[1] - in_len),
+            wall_ms,
+            net_j,
+        )
 
     baseline_records: list[dict[str, Any]] = []
     constrained_records: list[dict[str, Any]] = []
     for idx, item in enumerate(items, 1):
         base_prompt, _, _ = format_prompt_for_model(item, tokenizer=tokenizer)
-        for records, prompt in (
-            (baseline_records, base_prompt),
-            (constrained_records, base_prompt + code_prefill(item)),
+        prefill = code_prefill(item)
+        for records, prompt, forced in (
+            (baseline_records, base_prompt, ""),
+            (constrained_records, base_prompt + prefill, prefill),
         ):
-            raw, tokens, wall_ms, net_j = generate(prompt)
+            raw, tokens, wall_ms, net_j = generate(prompt, forced)
             correct, compile_ok, filtered = score_code(
                 item, raw, extract_answer_for_group, extract_code_solution
             )
