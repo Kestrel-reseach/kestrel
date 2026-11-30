@@ -11,28 +11,53 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import sys
 import time
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT = REPO_ROOT.parent
-for path in (REPO_ROOT, WORKSPACE_ROOT / "kestrel-eval"):
-    if str(path) not in sys.path:
-        sys.path.insert(0, str(path))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+KESTREL_EVAL_ROOT = WORKSPACE_ROOT / "kestrel-eval"
+if str(KESTREL_EVAL_ROOT) not in sys.path:
+    sys.path.append(str(KESTREL_EVAL_ROOT))
+
+
+def _load_validation_module() -> ModuleType:
+    """Load sibling run_phase1_validation even if another repo provides package `scripts`."""
+    try:
+        from scripts import run_phase1_validation as module
+
+        return module
+    except ImportError:
+        path = Path(__file__).resolve().with_name("run_phase1_validation.py")
+        spec = importlib.util.spec_from_file_location(
+            "kestrel_run_phase1_validation", path
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {path}") from None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+
 
 from kestrel.early_exit import TokenEarlyExit, select_threshold  # noqa: E402
-from scripts.run_phase1_validation import (  # noqa: E402
-    ENERGY_LABEL,
-    GROUP_CAPS,
-    MODEL_ID,
-    _git_rev,
-    _private_dir,
-    maybe_merge,
-    summarize,
-)
+
+_val = _load_validation_module()
+ENERGY_LABEL = _val.ENERGY_LABEL
+GROUP_CAPS = _val.GROUP_CAPS
+MODEL_ID = _val.MODEL_ID
+_git_rev = _val._git_rev
+_private_dir = _val._private_dir
+load_items_for_groups = _val.load_items_for_groups
+maybe_merge = _val.maybe_merge
+summarize = _val.summarize
 
 DEFAULT_CHECK_EVERY = 32
 DEFAULT_MIN_TOKENS = 32
@@ -129,7 +154,6 @@ def main() -> None:
     from evaluation.prompts import format_prompt_for_model
     from kestrel.verifier import VerifierExample, VerifierFeatures, temperature_scale
     from kestrel.verifier_numpy import NumpyLogisticHead
-    from scripts.run_phase1_validation import load_items_for_groups
 
     if not args.adapter_dir.is_dir():
         raise FileNotFoundError(f"Adapter directory not found: {args.adapter_dir}")

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -271,3 +274,28 @@ def test_load_items_for_groups_reads_split_directory(tmp_path: Path) -> None:
     )
     items = load_items_for_groups(tmp_path, ("math", "science_mcq"))
     assert [item["item_id"] for item in items] == ["m1", "s1"]
+
+
+def test_early_exit_script_imports_with_competing_scripts_package(
+    tmp_path: Path,
+) -> None:
+    foreign_scripts = tmp_path / "scripts"
+    foreign_scripts.mkdir()
+    (foreign_scripts / "__init__.py").write_text("", encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(tmp_path)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "run_phase1_early_exit.py"),
+            "--help",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--adapter-dir" in proc.stdout
