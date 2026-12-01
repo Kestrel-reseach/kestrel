@@ -148,7 +148,8 @@ def main() -> None:
         torch.cuda.manual_seed_all(args.seed)
 
     items = load_items_for_groups(
-        args.suite_dir, ("math", "science_mcq", "knowledge_mcq", "code"),
+        args.suite_dir,
+        ("math", "science_mcq", "knowledge_mcq", "code"),
         args.limit_per_group,
     )
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_id, local_files_only=True)

@@ -94,11 +94,14 @@ def test_build_report_is_aggregate_only_and_marks_vram_cap() -> None:
     assert report["systems"]["candidate"]["accuracy_pct"] == 100.0
     assert report["vram"]["within_cap"] is True
     assert "secret-item" not in str(report)
-    assert build_report(
-        records=records,
-        tokenizer_id="x",
-        quantisation="nf4",
-        model_label="x",
-        args=_args(),
-        vram_mb=1600.0,
-    )["vram"]["within_cap"] is False
+    assert (
+        build_report(
+            records=records,
+            tokenizer_id="x",
+            quantisation="nf4",
+            model_label="x",
+            args=_args(),
+            vram_mb=1600.0,
+        )["vram"]["within_cap"]
+        is False
+    )
