@@ -1,0 +1,126 @@
+"""Hardware-free tests for the on-policy distillation helpers and runner."""
+
+from __future__ import annotations
+
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from kestrel.opd import completion_token_logprobs, opd_loss, train_order
+from scripts.train_phase2_opd import CONTEXT_LENGTH, ROLLOUT_CAPS
+
+
+class FakeTensor:
+    """Minimal tensor double: only the ops the OPD helpers use."""
+
+    def __init__(self, values: object) -> None:
+        self.arr = np.asarray(values, dtype=float)
+        self.shape = self.arr.shape
+
+    def log_softmax(self, dim: int = -1) -> "FakeTensor":
+        shifted = self.arr - np.max(self.arr, axis=dim, keepdims=True)
+        return FakeTensor(
+            shifted - np.log(np.exp(shifted).sum(axis=dim, keepdims=True))
+        )
+
+    def __getitem__(self, key: object) -> "FakeTensor":
+        return FakeTensor(self.arr[key])
+
+    def unsqueeze(self, dim: int) -> "FakeTensor":
+        return FakeTensor(np.expand_dims(self.arr, axis=dim))
+
+    def gather(self, dim: int, index: "FakeTensor") -> "FakeTensor":
+        return FakeTensor(np.take_along_axis(self.arr, index.arr.astype(int), axis=dim))
+
+    def squeeze(self) -> "FakeTensor":
+        return FakeTensor(np.squeeze(self.arr))
+
+    def detach(self) -> "FakeTensor":
+        return self
+
+    def float(self) -> "FakeTensor":
+        return self
+
+    def mean(self) -> "FakeTensor":
+        return FakeTensor(np.mean(self.arr))
+
+    def item(self) -> float:
+        return float(self.arr)
+
+    def _other(self, other: object) -> np.ndarray:
+        return other.arr if isinstance(other, FakeTensor) else np.asarray(other)
+
+    def __sub__(self, other: object) -> "FakeTensor":
+        return FakeTensor(self.arr - self._other(other))
+
+    def __mul__(self, other: object) -> "FakeTensor":
+        return FakeTensor(self.arr * self._other(other))
+
+
+def test_completion_logprobs_align_with_next_token_prediction() -> None:
+    rng = np.random.default_rng(7)
+    logits = FakeTensor(rng.normal(size=(1, 6, 4)))
+    ids = FakeTensor([[0, 1, 2, 3, 1, 2]])
+    prompt_len = 2
+    got = completion_token_logprobs(logits, ids, prompt_len)
+    shift = logits.arr[0] - logits.arr[0].max(axis=-1, keepdims=True)
+    log_probs = shift - np.log(np.exp(shift).sum(axis=-1, keepdims=True))
+    expected = [log_probs[p - 1, int(ids.arr[0, p])] for p in range(prompt_len, 6)]
+    np.testing.assert_allclose(got.arr, expected)
+
+
+def test_completion_logprobs_rejects_bad_shapes() -> None:
+    logits = FakeTensor(np.zeros((1, 5, 4)))
+    ids = FakeTensor([[0, 1, 2]])
+    with pytest.raises(ValueError):
+        completion_token_logprobs(logits, ids, 3)
+    with pytest.raises(ValueError):
+        completion_token_logprobs(FakeTensor(np.zeros((2, 5, 4))), ids, 1)
+
+
+def test_opd_loss_reward_sign_and_value() -> None:
+    student = FakeTensor([-2.0, -3.0])
+    teacher = FakeTensor([-1.0, -4.0])
+    # rewards = [-1, +1]; loss = sum(reward * student_logprob) / 2 = (2 - 3) / 2
+    loss = opd_loss(student, teacher)
+    assert math.isclose(loss.item(), -0.5, rel_tol=1e-12)
+    with pytest.raises(ValueError):
+        opd_loss(student, FakeTensor([-1.0]))
+
+
+def test_train_order_is_deterministic_and_cycles() -> None:
+    first = train_order(7, 20, 20260102)
+    assert first == train_order(7, 20, 20260102)
+    assert len(first) == 20
+    assert len(set(first[:7])) == 7
+    assert first[7:] == first[:13]
+    assert train_order(0, 5, 1) == []
+
+
+def test_rollout_caps_fit_context() -> None:
+    assert set(ROLLOUT_CAPS) == {"math", "science_mcq", "knowledge_mcq", "code"}
+    assert all(0 < cap < CONTEXT_LENGTH for cap in ROLLOUT_CAPS.values())
+
+
+def test_runner_imports_with_competing_scripts_package(tmp_path: Path) -> None:
+    foreign_scripts = tmp_path / "scripts"
+    foreign_scripts.mkdir()
+    (foreign_scripts / "__init__.py").write_text("", encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(tmp_path)
+    proc = subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "train_phase2_opd.py"), "--help"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--teacher-id" in proc.stdout
