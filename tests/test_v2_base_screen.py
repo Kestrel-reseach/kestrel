@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -63,6 +67,29 @@ def test_slug_is_safe_and_bounded() -> None:
     assert slug("Qwen/Qwen3.5-2B") == "Qwen_Qwen3.5-2B"
     assert slug("/tmp/../x y.gguf") == "tmp_.._x_y.gguf"
     assert len(slug("a" * 200)) == 80
+
+
+def test_script_imports_with_competing_scripts_package(tmp_path: Path) -> None:
+    foreign_scripts = tmp_path / "scripts"
+    foreign_scripts.mkdir()
+    (foreign_scripts / "__init__.py").write_text("", encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(tmp_path)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "run_v2_base_screen.py"),
+            "--help",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--gguf-path" in proc.stdout
 
 
 def test_build_report_is_aggregate_only_and_marks_vram_cap() -> None:
