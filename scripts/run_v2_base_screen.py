@@ -24,8 +24,9 @@ from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT = REPO_ROOT.parent
-# Keep this repo first: kestrel-eval also has a scripts/ package.
-for path in (REPO_ROOT, WORKSPACE_ROOT / "kestrel-eval"):
+# Keep this repo first: kestrel-eval also has a scripts/ package. Insert the
+# foreign root first so REPO_ROOT ends up at sys.path[0].
+for path in (WORKSPACE_ROOT / "kestrel-eval", REPO_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
