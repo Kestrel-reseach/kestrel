@@ -85,7 +85,7 @@ def build_report(
         "step": "v2_base_screen",
         "status": "RUN",
         "energy_label": ENERGY_LABEL,
-        "split": "validation_checkable",
+        "split": getattr(args, "split_label", "validation_checkable"),
         "git_commit": _git_rev(REPO_ROOT),
         "seed": args.seed,
         "config": {
@@ -132,6 +132,11 @@ def main() -> None:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=20260102)
     parser.add_argument("--limit-per-group", type=int, default=None)
+    parser.add_argument(
+        "--split-label",
+        default="validation_checkable",
+        help="Label written into the report; use reserve_checkable for the reserve set.",
+    )
     args = parser.parse_args()
 
     tokenizer_id, quantisation, model_label = resolve_sources(args)

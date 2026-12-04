@@ -132,3 +132,28 @@ def test_build_report_is_aggregate_only_and_marks_vram_cap() -> None:
         )["vram"]["within_cap"]
         is False
     )
+
+
+def test_build_report_can_label_reserve_split() -> None:
+    records = [
+        {
+            "item_id": "x",
+            "group": "math",
+            "correct": True,
+            "tokens_generated": 1,
+            "truncated": False,
+            "wall_time_ms": 1.0,
+            "net_energy_joules": 1.0,
+            "gross_energy_joules": 1.0,
+            "nvml_process_vram_mb": 1000.0,
+        }
+    ]
+    report = build_report(
+        records=records,
+        tokenizer_id="x",
+        quantisation="nf4",
+        model_label="x",
+        args=_args(split_label="reserve_checkable"),
+        vram_mb=1000.0,
+    )
+    assert report["split"] == "reserve_checkable"
