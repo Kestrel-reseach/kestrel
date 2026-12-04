@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import nullcontext
 import time
 from pathlib import Path
 from typing import Any
@@ -45,7 +46,12 @@ ARM_NAMES = ("a", "b")
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter-a", type=Path, required=True)
-    parser.add_argument("--adapter-b", type=Path, required=True)
+    parser.add_argument(
+        "--adapter-b",
+        type=Path,
+        default=None,
+        help="Omit to compare against the base model with all adapters disabled.",
+    )
     parser.add_argument("--label-a", default="a")
     parser.add_argument("--label-b", default="b")
     parser.add_argument("--base-model-id", default=BASE_MODEL_ID)
@@ -71,9 +77,10 @@ def main() -> None:
     from evaluation.metrics import get_vram_breakdown_mb
     from evaluation.prompts import format_prompt_for_model
 
-    for path in (args.adapter_a, args.adapter_b):
-        if not path.is_dir():
-            raise FileNotFoundError(f"Adapter directory not found: {path}")
+    if not args.adapter_a.is_dir():
+        raise FileNotFoundError(f"Adapter directory not found: {args.adapter_a}")
+    if args.adapter_b is not None and not args.adapter_b.is_dir():
+        raise FileNotFoundError(f"Adapter directory not found: {args.adapter_b}")
 
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
@@ -123,7 +130,10 @@ def main() -> None:
     for step, (item_index, arm_index) in enumerate(pairs, 1):
         arm = ARM_NAMES[arm_index]
         item = items[item_index]
-        model.set_adapter(arm)
+        use_base = args.adapter_b is None and arm == ARM_NAMES[1]
+        if not use_base:
+            model.set_adapter(arm)
+        context = model.disable_adapter() if use_base else nullcontext()
         group = str(item["group"])
         prompt, _, _ = format_prompt_for_model(item, tokenizer=tokenizer)
         enc = tokenizer(prompt, return_tensors="pt").to(model.device)
@@ -139,7 +149,7 @@ def main() -> None:
         torch.cuda.synchronize()
         mj0 = read_gpu_energy_mj()
         t0 = time.perf_counter()
-        with torch.no_grad():
+        with context, torch.no_grad():
             out = model.generate(**enc, **gen_kwargs)
         torch.cuda.synchronize()
         t1 = time.perf_counter()
@@ -190,7 +200,7 @@ def main() -> None:
         "config": {
             "base_model_id": args.base_model_id,
             "adapter_a": str(args.adapter_a),
-            "adapter_b": str(args.adapter_b),
+            "adapter_b": str(args.adapter_b) if args.adapter_b else None,
             "items": len(items),
             "group_caps": GROUP_CAPS,
             "context_length": 2048,
