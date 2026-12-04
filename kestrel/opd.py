@@ -51,3 +51,34 @@ def train_order(n_items: int, steps: int, seed: int) -> list[int]:
     order = list(range(n_items))
     random.Random(seed).shuffle(order)
     return [order[i % n_items] for i in range(steps)]
+
+
+def delta_opd_loss(
+    student_logprobs: Any,
+    post_logprobs: Any,
+    pre_logprobs: Any,
+    *,
+    clamp: float | None = None,
+) -> Any:
+    """Sampled-token Delta-OPD loss.
+
+    The reward is the teacher's RL-induced policy shift, log q_post - log q_pre,
+    rather than the absolute teacher/student gap. Minimising
+    ``-delta.detach() * log pi_student`` increases the probability of tokens the
+    RL teacher boosted relative to its own pre-RL base.
+    """
+    if not (student_logprobs.shape == post_logprobs.shape == pre_logprobs.shape):
+        raise ValueError("student, post and pre log-probs must have the same shape")
+    delta = post_logprobs.detach() - pre_logprobs.detach()
+    if clamp is not None:
+        delta = delta.clamp(-clamp, clamp)
+    return -(delta * student_logprobs).mean()
+
+
+def select_hard_items(pass_rates: list[float], limit: int, seed: int) -> list[int]:
+    """Deterministically choose items with 0 < pass rate < 1 (hard but solvable)."""
+    if limit <= 0:
+        return []
+    eligible = [i for i, rate in enumerate(pass_rates) if 0.0 < rate < 1.0]
+    random.Random(seed).shuffle(eligible)
+    return eligible[:limit]

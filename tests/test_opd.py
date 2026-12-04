@@ -11,7 +11,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from kestrel.opd import completion_token_logprobs, opd_loss, train_order
+from kestrel.opd import (
+    completion_token_logprobs,
+    delta_opd_loss,
+    opd_loss,
+    select_hard_items,
+    train_order,
+)
 from scripts.train_phase2_opd import CONTEXT_LENGTH, ROLLOUT_CAPS
 
 
@@ -46,6 +52,9 @@ class FakeTensor:
     def float(self) -> "FakeTensor":
         return self
 
+    def clamp(self, lo: float, hi: float) -> "FakeTensor":
+        return FakeTensor(np.clip(self.arr, lo, hi))
+
     def mean(self) -> "FakeTensor":
         return FakeTensor(np.mean(self.arr))
 
@@ -60,6 +69,9 @@ class FakeTensor:
 
     def __mul__(self, other: object) -> "FakeTensor":
         return FakeTensor(self.arr * self._other(other))
+
+    def __neg__(self) -> "FakeTensor":
+        return FakeTensor(-self.arr)
 
 
 def test_completion_logprobs_align_with_next_token_prediction() -> None:
@@ -124,3 +136,21 @@ def test_runner_imports_with_competing_scripts_package(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "--teacher-id" in proc.stdout
+
+
+def test_delta_opd_loss_uses_policy_shift_and_clamp() -> None:
+    student = FakeTensor([-2.0])
+    post = FakeTensor([-1.0])
+    pre = FakeTensor([-3.0])
+    assert math.isclose(delta_opd_loss(student, post, pre).item(), 4.0)
+    assert math.isclose(delta_opd_loss(student, post, pre, clamp=1.0).item(), 2.0)
+    with pytest.raises(ValueError):
+        delta_opd_loss(student, post, FakeTensor([-1.0, -2.0]))
+
+
+def test_select_hard_items_excludes_certain_and_impossible() -> None:
+    rates = [0.0, 0.25, 1.0, 0.5, 0.75, 0.0]
+    chosen = select_hard_items(rates, 3, 20260102)
+    assert set(chosen) <= {1, 3, 4}
+    assert chosen == select_hard_items(rates, 3, 20260102)
+    assert select_hard_items(rates, 0, 1) == []
