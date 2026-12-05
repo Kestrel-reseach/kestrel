@@ -242,14 +242,17 @@ def main() -> None:
         with torch.no_grad():
             post_logits = post_teacher(input_ids=ids, attention_mask=mask).logits
             post_lp = completion_token_logprobs(post_logits.float(), ids, in_len)
+            pre_lp = None
             if args.arm == "a2":
                 assert pre_teacher is not None
                 pre_logits = pre_teacher(input_ids=ids, attention_mask=mask).logits
                 pre_lp = completion_token_logprobs(pre_logits.float(), ids, in_len)
-                # Clamped policy-shift advantage; fixed stability measure.
-                loss = delta_opd_loss(student_lp, post_lp, pre_lp, clamp=1.0)
-            else:
-                loss = opd_loss(student_lp, post_lp)
+        # Loss must be built outside no_grad so gradients reach the student LoRA.
+        if args.arm == "a2":
+            assert pre_lp is not None
+            loss = delta_opd_loss(student_lp, post_lp, pre_lp, clamp=1.0)
+        else:
+            loss = opd_loss(student_lp, post_lp)
 
         optimizer.zero_grad()
         loss.backward()
