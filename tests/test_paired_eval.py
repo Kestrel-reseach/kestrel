@@ -29,6 +29,7 @@ def test_paired_bootstrap_ci_covers_mean() -> None:
     diffs = [0.01] * 40 + [-0.01] * 40
     low, high = paired_bootstrap_ci(diffs, n_boot=2000, seed=7)
     assert low < 0.0 < high
+    assert -2.0 < low < 0.0 < high < 2.0  # percentage points, not fractions
     assert low == paired_bootstrap_ci(diffs, n_boot=2000, seed=7)[0]
 
 

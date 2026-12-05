@@ -3,8 +3,9 @@
 
 Hardware-free here; A runs this on a free T4. The student samples its own
 rollouts from hard-but-solvable train items. Arm a1 uses a post-RL teacher;
-arm a2 distils the teacher's RL-induced policy shift relative to its own
-pre-RL base. No validation tuning, no threshold, no locked or reserve data.
+arm a2 distils the teacher's post-training policy shift relative to its own
+base checkpoint. The pair is base -> instruct rather than a pure RL pair,
+because both share the student's tokenizer byte-for-byte. No validation tuning, no threshold, no locked or reserve data.
 """
 
 from __future__ import annotations
@@ -36,8 +37,8 @@ from scripts.train_phase1_grpo import sha256_file  # noqa: E402
 from scripts.train_phase2_opd import CONTEXT_LENGTH, ROLLOUT_CAPS  # noqa: E402
 
 STUDENT_ID = "Qwen/Qwen2.5-1.5B-Instruct"
-POST_TEACHER_ID = "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
-PRE_TEACHER_ID = "Qwen/Qwen2.5-Math-7B"
+POST_TEACHER_ID = "Qwen/Qwen2.5-7B-Instruct"
+PRE_TEACHER_ID = "Qwen/Qwen2.5-7B"
 PROBE_CAP = 128
 
 

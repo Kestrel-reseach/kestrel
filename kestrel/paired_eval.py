@@ -24,7 +24,11 @@ def interleave_items(n_items: int, n_arms: int, seed: int) -> list[tuple[int, in
 def paired_bootstrap_ci(
     diffs: list[float], *, n_boot: int = 10_000, seed: int = 20260102
 ) -> tuple[float, float]:
-    """95% percentile bootstrap CI for the mean of paired per-item differences."""
+    """95% percentile bootstrap CI for the mean paired difference, in points.
+
+    ``diffs`` are per-item differences as fractions (1, 0, -1 for correctness);
+    the returned bounds are multiplied by 100 so they are percentage points.
+    """
     if not diffs or n_boot <= 0:
         raise ValueError("diffs and n_boot must be non-empty/positive")
     rng = random.Random(seed)
@@ -32,8 +36,8 @@ def paired_bootstrap_ci(
     means = [sum(diffs[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_boot)]
     means.sort()
     return (
-        round(means[int(0.025 * n_boot)], 6),
-        round(means[int(0.975 * n_boot)], 6),
+        round(means[int(0.025 * n_boot)] * 100, 2),
+        round(means[int(0.975 * n_boot)] * 100, 2),
     )
 
 
