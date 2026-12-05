@@ -154,3 +154,19 @@ def test_select_hard_items_excludes_certain_and_impossible() -> None:
     assert set(chosen) <= {1, 3, 4}
     assert chosen == select_hard_items(rates, 3, 20260102)
     assert select_hard_items(rates, 0, 1) == []
+
+
+def test_delta_opd_loss_is_built_outside_no_grad() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    lines = (repo_root / "scripts" / "train_delta_opd.py").read_text().splitlines()
+    loss_idx = next(
+        i for i, line in enumerate(lines) if "loss = delta_opd_loss" in line
+    )
+    no_grad_idx = max(
+        i for i, line in enumerate(lines[:loss_idx]) if "with torch.no_grad():" in line
+    )
+    no_grad_indent = len(lines[no_grad_idx]) - len(lines[no_grad_idx].lstrip())
+    between = [line for line in lines[no_grad_idx + 1 : loss_idx] if line.strip()]
+    assert any(
+        len(line) - len(line.lstrip()) <= no_grad_indent for line in between
+    ), "loss must be outside the no_grad block"
