@@ -115,7 +115,8 @@ def main() -> None:
     model = PeftModel.from_pretrained(
         base, str(args.adapter_a), adapter_name=ARM_NAMES[0]
     )
-    model.load_adapter(str(args.adapter_b), adapter_name=ARM_NAMES[1])
+    if args.adapter_b is not None:
+        model.load_adapter(str(args.adapter_b), adapter_name=ARM_NAMES[1])
     model.eval()
 
     torch.cuda.synchronize()
