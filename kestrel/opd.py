@@ -24,11 +24,13 @@ def completion_token_logprobs(logits: Any, input_ids: Any, prompt_len: int) -> A
         raise ValueError("prompt_len must be in (0, sequence length)")
     if logits.shape[0] != 1 or input_ids.shape[0] != 1:
         raise ValueError("only batch size one is supported")
-    log_probs = logits.log_softmax(dim=-1)
     count = input_ids.shape[1] - prompt_len
-    selected = log_probs[:, prompt_len - 1 : prompt_len - 1 + count]
+    # Slice before the float/log_softmax: keeping only completion positions
+    # avoids materialising a full-sequence [1, L, V] float distribution.
+    selected = logits[:, prompt_len - 1 : prompt_len - 1 + count]
+    log_probs = selected.float().log_softmax(dim=-1)
     targets = input_ids[:, prompt_len:].unsqueeze(-1)
-    return selected.gather(dim=-1, index=targets).squeeze()
+    return log_probs.gather(dim=-1, index=targets).squeeze()
 
 
 def opd_loss(student_logprobs: Any, teacher_logprobs: Any) -> Any:

@@ -135,7 +135,6 @@ def main() -> None:
         device_map=device,
         local_files_only=True,
     )
-    student.config.use_cache = False
 
     def load_frozen(model_id: str) -> Any:
         model = AutoModelForCausalLM.from_pretrained(
@@ -165,6 +164,9 @@ def main() -> None:
     print("Probing frozen student for hard-but-solvable items...", flush=True)
     student.eval()
     rates = probe_pass_rates(items, student, student_tok, args.probe_samples, args.seed)
+    # Caching is disabled only for the training forwards, not the 3,200 probe
+    # generations (which otherwise take hours without KV reuse).
+    student.config.use_cache = False
     student = get_peft_model(
         student,
         LoraConfig(
@@ -238,15 +240,17 @@ def main() -> None:
         ids = out
         mask = torch.ones_like(ids)
         student_logits = student(input_ids=ids, attention_mask=mask).logits
-        student_lp = completion_token_logprobs(student_logits.float(), ids, in_len)
+        student_lp = completion_token_logprobs(student_logits, ids, in_len)
         with torch.no_grad():
             post_logits = post_teacher(input_ids=ids, attention_mask=mask).logits
-            post_lp = completion_token_logprobs(post_logits.float(), ids, in_len)
+            post_lp = completion_token_logprobs(post_logits, ids, in_len)
+            del post_logits
             pre_lp = None
             if args.arm == "a2":
                 assert pre_teacher is not None
                 pre_logits = pre_teacher(input_ids=ids, attention_mask=mask).logits
-                pre_lp = completion_token_logprobs(pre_logits.float(), ids, in_len)
+                pre_lp = completion_token_logprobs(pre_logits, ids, in_len)
+                del pre_logits
         # Loss must be built outside no_grad so gradients reach the student LoRA.
         if args.arm == "a2":
             assert pre_lp is not None
