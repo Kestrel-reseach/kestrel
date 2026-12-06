@@ -170,3 +170,13 @@ def test_delta_opd_loss_is_built_outside_no_grad() -> None:
     assert any(
         len(line) - len(line.lstrip()) <= no_grad_indent for line in between
     ), "loss must be outside the no_grad block"
+
+
+def test_logprob_helper_slices_before_float_logsoftmax() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    lines = (repo_root / "kestrel" / "opd.py").read_text().splitlines()
+    slice_idx = next(i for i, line in enumerate(lines) if "selected = logits[" in line)
+    softmax_idx = next(
+        i for i, line in enumerate(lines) if ".float().log_softmax" in line
+    )
+    assert slice_idx < softmax_idx
