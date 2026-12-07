@@ -16,7 +16,8 @@ from typing import Any
 def completion_token_logprobs(logits: Any, input_ids: Any, prompt_len: int) -> Any:
     """Return log pi(y_t | prefix) for each completion token.
 
-    logits has shape [1, L, V]; input_ids has shape [1, L]. Token at position
+    logits has shape [1, L, V] (or [1, count + 1, V] when sliced via
+    ``logits_to_keep``); input_ids has shape [1, L]. Token at position
     p is predicted by logits at position p-1, so completion tokens
     ``input_ids[prompt_len:]`` are predicted by ``logits[prompt_len-1:-1]``.
     """
@@ -25,9 +26,18 @@ def completion_token_logprobs(logits: Any, input_ids: Any, prompt_len: int) -> A
     if logits.shape[0] != 1 or input_ids.shape[0] != 1:
         raise ValueError("only batch size one is supported")
     count = input_ids.shape[1] - prompt_len
+    seq_len = logits.shape[1]
+    if seq_len == input_ids.shape[1]:
+        start = prompt_len - 1
+    elif seq_len == count + 1:
+        start = 0
+    else:
+        raise ValueError(
+            "logits sequence length must match input_ids or completion + 1"
+        )
     # Slice before the float/log_softmax: keeping only completion positions
     # avoids materialising a full-sequence [1, L, V] float distribution.
-    selected = logits[:, prompt_len - 1 : prompt_len - 1 + count]
+    selected = logits[:, start : start + count]
     log_probs = selected.float().log_softmax(dim=-1)
     targets = input_ids[:, prompt_len:].unsqueeze(-1)
     return log_probs.gather(dim=-1, index=targets).squeeze()
