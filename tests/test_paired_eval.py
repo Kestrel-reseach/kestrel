@@ -71,7 +71,7 @@ def test_runners_import_with_competing_scripts_package(tmp_path: Path) -> None:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(tmp_path)
     for script, flag in (
-        ("eval_delta_opd.py", "--adapter-b"),
+        ("eval_delta_opd.py", "--groups"),
         ("train_delta_opd.py", "--post-teacher-id"),
     ):
         proc = subprocess.run(
