@@ -30,7 +30,7 @@ from kestrel.paired_eval import (  # noqa: E402
     paired_se_pp,
     summarize_arm,
 )
-from kestrel.phase1_rewards import CHECKABLE_GROUPS, load_train_items  # noqa: E402
+from kestrel.phase1_rewards import load_train_items  # noqa: E402
 from scripts.run_phase1_validation import (  # noqa: E402
     ENERGY_LABEL,
     GROUP_CAPS,
@@ -41,6 +41,12 @@ from scripts.run_phase1_validation import (  # noqa: E402
 
 BASE_MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
 ARM_NAMES = ("a", "b")
+ALL_CAPS = {
+    **GROUP_CAPS,
+    "knowledge_qa": 64,
+    "memory_probe": 64,
+}
+MCQ_GROUPS = ("science_mcq", "knowledge_mcq")
 
 
 def main() -> None:
@@ -66,6 +72,11 @@ def main() -> None:
     parser.add_argument("--limit-per-group", type=int, default=None)
     parser.add_argument("--warmup-per-arm", type=int, default=20)
     parser.add_argument("--split-label", default="validation_checkable")
+    parser.add_argument(
+        "--groups",
+        default="math,science_mcq,knowledge_mcq,code",
+        help="Comma-separated group names to evaluate.",
+    )
     args = parser.parse_args()
 
     import torch
@@ -86,7 +97,13 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
 
-    paths = [args.suite_dir / f"{group}.jsonl" for group in CHECKABLE_GROUPS]
+    groups = tuple(g.strip() for g in args.groups.split(",") if g.strip())
+    if not groups:
+        raise ValueError("--groups must name at least one group")
+    unknown = [g for g in groups if g not in ALL_CAPS]
+    if unknown:
+        raise ValueError(f"Unknown group(s): {unknown}")
+    paths = [args.suite_dir / f"{group}.jsonl" for group in groups]
     missing = [str(path) for path in paths if not path.is_file()]
     if missing:
         raise FileNotFoundError(f"Missing suite files: {missing}")
@@ -140,11 +157,11 @@ def main() -> None:
         enc = tokenizer(prompt, return_tensors="pt").to(model.device)
         in_len = int(enc.input_ids.shape[1])
         gen_kwargs: dict[str, Any] = {
-            "max_new_tokens": GROUP_CAPS[group],
+            "max_new_tokens": ALL_CAPS[group],
             "do_sample": False,
             "pad_token_id": tokenizer.eos_token_id,
         }
-        if group in ("science_mcq", "knowledge_mcq"):
+        if group in MCQ_GROUPS:
             gen_kwargs["eos_token_id"] = [tokenizer.eos_token_id, 198, 271]
 
         torch.cuda.synchronize()
@@ -172,7 +189,7 @@ def main() -> None:
                 "arm": arm,
                 "correct": bool(correct),
                 "tokens_generated": gen_len,
-                "truncated": gen_len >= GROUP_CAPS[group],
+                "truncated": gen_len >= ALL_CAPS[group],
                 "wall_time_ms": round(wall_ms, 2),
                 "net_energy_joules": round(net_j, 4),
             }
@@ -203,7 +220,7 @@ def main() -> None:
             "adapter_a": str(args.adapter_a),
             "adapter_b": str(args.adapter_b) if args.adapter_b else None,
             "items": len(items),
-            "group_caps": GROUP_CAPS,
+            "group_caps": {group: ALL_CAPS[group] for group in groups},
             "context_length": 2048,
         },
         "systems": {labels[arm]: summarize_arm(by_arm[arm]) for arm in ARM_NAMES},
