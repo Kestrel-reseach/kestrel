@@ -69,3 +69,17 @@ def arm_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
         name: summarize_arm([r for r in records if r["arm"] == name])
         for name in ARM_NAMES
     }
+
+
+def strip_leading_bos(prompt: str, bos_token: str | None) -> str:
+    """Strip one leading BOS token so llama_cpp does not prepend a duplicate BOS."""
+    if bos_token and prompt.startswith(bos_token):
+        return prompt[len(bos_token) :]
+    return prompt
+
+
+def curve_prompt_token_cap(target_length: int, context_length: int) -> int:
+    """Leave room for llama_cpp's BOS token and one completion token inside n_ctx."""
+    if context_length <= 2:
+        raise ValueError("context_length must exceed 2")
+    return min(target_length, context_length - 2)

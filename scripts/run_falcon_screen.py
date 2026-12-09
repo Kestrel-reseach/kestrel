@@ -24,9 +24,11 @@ for path in (WORKSPACE_ROOT / "kestrel-eval", REPO_ROOT):
 from kestrel.falcon_screen import (  # noqa: E402
     ARM_NAMES,
     arm_summary,
+    curve_prompt_token_cap,
     drift_check,
     interleave_aba,
     paired_vs_baseline,
+    strip_leading_bos,
 )
 from kestrel.phase1_rewards import CHECKABLE_GROUPS, load_train_items  # noqa: E402
 from scripts.run_phase1_validation import (  # noqa: E402
@@ -133,6 +135,7 @@ def main() -> None:
         item = items[item_index]
         group = str(item["group"])
         prompt, _, _ = format_prompt_for_model(item, tokenizer=tokenizer)
+        prompt = strip_leading_bos(prompt, getattr(tokenizer, "bos_token", None))
         gen_kwargs: dict[str, Any] = {
             "max_tokens": GROUP_CAPS[group],
             "temperature": 0.0,
@@ -219,10 +222,14 @@ def measure_curves(
         llm, _ = backends[arm]
         row: dict[str, Any] = {}
         for length in (512, 1024, 2048):
-            prompt = "The capital of France is Paris. " * (length // 6 + 1)
-            ids = tokenizer(prompt, return_tensors="pt").input_ids[0]
-            ids = ids[:length]
-            trimmed = tokenizer.decode(ids, skip_special_tokens=True)
+            cap = curve_prompt_token_cap(length, CONTEXT_LENGTH)
+            prompt = "The capital of France is Paris. " * (length // 6 + 2)
+            ids = tokenizer(
+                prompt, add_special_tokens=False, return_tensors="pt"
+            ).input_ids[0][:cap]
+            trimmed = tokenizer.decode(
+                ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
+            )
             t0 = time.perf_counter()
             llm.create_completion(prompt=trimmed, max_tokens=1, temperature=0.0)
             row[str(length)] = round((time.perf_counter() - t0) * 1000.0, 2)

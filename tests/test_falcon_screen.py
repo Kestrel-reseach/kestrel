@@ -10,9 +10,11 @@ from pathlib import Path
 from kestrel.falcon_screen import (
     ARM_NAMES,
     arm_summary,
+    curve_prompt_token_cap,
     drift_check,
     interleave_aba,
     paired_vs_baseline,
+    strip_leading_bos,
 )
 
 
@@ -79,3 +81,21 @@ def test_runner_imports_with_competing_scripts_package(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "--candidate-gguf" in proc.stdout
+
+
+def test_strip_leading_bos_avoids_duplicate_bos() -> None:
+    assert (
+        strip_leading_bos("<|begin_of_text|><|im_start|>user\nhi", "<|begin_of_text|>")
+        == "<|im_start|>user\nhi"
+    )
+    assert strip_leading_bos("<|im_start|>user\nhi", None) == "<|im_start|>user\nhi"
+    assert (
+        strip_leading_bos("<|im_start|>user\nhi", "<|begin_of_text|>")
+        == "<|im_start|>user\nhi"
+    )
+
+
+def test_curve_prompt_token_cap_fits_context_window() -> None:
+    assert curve_prompt_token_cap(512, 2048) == 512
+    assert curve_prompt_token_cap(1024, 2048) == 1024
+    assert curve_prompt_token_cap(2048, 2048) == 2046
