@@ -27,6 +27,7 @@ from kestrel.phase1_rewards import load_train_items  # noqa: E402
 from kestrel.oracle_retrieval import (  # noqa: E402
     gold_rank,
     oracle_verdict,
+    question_text,
     summarize_oracle,
 )
 from kestrel.paired_eval import interleave_items  # noqa: E402
@@ -107,7 +108,7 @@ def main() -> None:
         gold = str(metadata.get("passage") or "").strip()
         if not gold:
             continue
-        question = str(item.get("question") or "").strip()
+        question = question_text(item)
         hits = retriever.retrieve(question, top_k=args.pool)
         rank = gold_rank(
             hits,

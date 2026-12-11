@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from kestrel.oracle_retrieval import gold_rank, oracle_verdict, summarize_oracle
+from kestrel.oracle_retrieval import (
+    gold_rank,
+    oracle_verdict,
+    question_text,
+    summarize_oracle,
+)
 
 
 def _hits() -> list[dict[str, object]]:
@@ -61,3 +66,17 @@ def test_reranker_ceiling_uses_rank_misses() -> None:
         "failure_classes": {"recall_miss": 2, "rank_miss": 10, "generator_limit": 3},
     }
     assert oracle_verdict(summary)["reranker_ceiling_pp"] == 5.0
+
+
+def test_question_text_falls_back_to_prompt_when_question_missing() -> None:
+    assert (
+        question_text({"prompt": "When was Alastair Ravenswood born?"})
+        == "When was Alastair Ravenswood born?"
+    )
+    assert (
+        question_text(
+            {"prompt": "Passage:\nAlpha.\n\nQuestion: When was X born?\nAnswer:"}
+        )
+        == "When was X born?"
+    )
+    assert question_text({"question": " Explicit? ", "prompt": "Other"}) == "Explicit?"
