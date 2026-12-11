@@ -9,7 +9,18 @@ Python.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable
+
+
+def question_text(item: dict[str, Any]) -> str:
+    """Return standalone question text, falling back to prompt when missing."""
+    explicit = str(item.get("question") or "").strip()
+    if explicit:
+        return explicit
+    prompt = str(item.get("prompt") or "")
+    match = re.search(r"Question:\s*(.*?)(?:\nAnswer:|$)", prompt, re.DOTALL)
+    return match.group(1).strip() if match else prompt.strip()
 
 
 def gold_rank(
