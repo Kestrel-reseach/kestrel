@@ -10,6 +10,7 @@ from kestrel.selector_screen import (
     context_prompt,
     paired_vs_top3,
     selector_verdict,
+    top1_confirmation_verdict,
 )
 
 
@@ -78,6 +79,21 @@ def test_verdict_selector_not_needed_when_top1_matches() -> None:
         capture=0.6,
     )
     assert verdict["verdict"] == "SELECTOR_NOT_NEEDED"
+
+
+def test_top1_confirmation_rule() -> None:
+    ok = top1_confirmation_verdict(
+        delta_pp=15.0, ci_pp=[8.0, 22.0], energy_ratio_value=0.34
+    )
+    assert ok["verdict"] == "CONFIRMED"
+    refuted = top1_confirmation_verdict(
+        delta_pp=-1.0, ci_pp=[-6.0, 4.0], energy_ratio_value=0.4
+    )
+    assert refuted["verdict"] == "REFUTED"
+    weak = top1_confirmation_verdict(
+        delta_pp=3.0, ci_pp=[-2.0, 8.0], energy_ratio_value=0.7
+    )
+    assert weak["verdict"] == "INCONCLUSIVE"
 
 
 def test_verdict_kill_when_nothing_beats_top3() -> None:
