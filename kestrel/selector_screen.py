@@ -149,6 +149,38 @@ def selector_verdict(
     }
 
 
+def top1_confirmation_verdict(
+    *,
+    delta_pp: float,
+    ci_pp: list[float],
+    energy_ratio_value: float | None,
+) -> dict[str, Any]:
+    """Pre-registered rule for the first-use top-1 confirmation screen.
+
+    CONFIRMED: paired gain at least +5 pp over top-3 with a CI excluding zero
+    and J/correct at most 0.60x (validation measured 0.3411x). REFUTED when
+    the gain is at or below zero or the energy ratio exceeds 1.00x.
+    """
+    if delta_pp <= 0.0 or (energy_ratio_value is not None and energy_ratio_value > 1.0):
+        return {
+            "verdict": "REFUTED",
+            "reasons": [
+                f"delta {delta_pp} pp / energy ratio {energy_ratio_value} negate the top-1 gain"
+            ],
+        }
+    if (
+        delta_pp >= 5.0
+        and ci_pp[0] > 0.0
+        and energy_ratio_value is not None
+        and energy_ratio_value <= 0.60
+    ):
+        return {"verdict": "CONFIRMED", "reasons": []}
+    return {
+        "verdict": "INCONCLUSIVE",
+        "reasons": ["gain below +5 pp, CI includes zero, or energy above 0.60x"],
+    }
+
+
 def arm_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         name: summarize_arm([r for r in records if r["arm"] == name])
