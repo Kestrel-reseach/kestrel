@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,24 @@ def score_records(
     return records
 
 
+def chunk_generations(
+    decoded: list[str], batch_len: int, samples_per_item: int
+) -> list[list[str]]:
+    """Group flat decoded sequences back into per-item completion lists."""
+    if batch_len < 0 or samples_per_item <= 0:
+        raise ValueError("batch_len must be >= 0 and samples_per_item > 0")
+    expected = batch_len * samples_per_item
+    if len(decoded) != expected:
+        raise RuntimeError(f"Expected {expected} generations, got {len(decoded)}")
+    return [
+        [
+            str(text)
+            for text in decoded[i * samples_per_item : (i + 1) * samples_per_item]
+        ]
+        for i in range(batch_len)
+    ]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aligner-id", default=ALIGNER_ID)
@@ -64,9 +83,14 @@ def main() -> None:
     parser.add_argument("--samples-per-item", type=int, default=4)
     parser.add_argument("--per-item-cap", type=int, default=2)
     parser.add_argument("--temperature", type=float, default=0.9)
+    parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--limit-per-group", type=int, default=None)
     parser.add_argument("--seed", type=int, default=20260102)
     args = parser.parse_args()
+    if args.batch_size <= 0:
+        raise ValueError("--batch-size must be positive")
+    if args.samples_per_item <= 0:
+        raise ValueError("--samples-per-item must be positive")
 
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -99,9 +123,15 @@ def main() -> None:
     model.eval()
 
     generations: list[list[str]] = []
-    for item in items:
-        prompt = format_prompt_for_model(item, tokenizer=tokenizer)[0]
-        inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+    t0 = time.perf_counter()
+    total = len(items)
+    for offset in range(0, total, args.batch_size):
+        batch = items[offset : offset + args.batch_size]
+        prompts = [
+            format_prompt_for_model(item, tokenizer=tokenizer)[0] for item in batch
+        ]
+        inputs = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
+        prompt_len = int(inputs["input_ids"].shape[1])
         with torch.no_grad():
             output = model.generate(
                 **inputs,
@@ -111,9 +141,18 @@ def main() -> None:
                 num_return_sequences=args.samples_per_item,
                 pad_token_id=tokenizer.pad_token_id,
             )
-        prompt_len = inputs["input_ids"].shape[1]
-        texts = tokenizer.batch_decode(output[:, prompt_len:], skip_special_tokens=True)
-        generations.append([str(text) for text in texts])
+        decoded = tokenizer.batch_decode(
+            output[:, prompt_len:], skip_special_tokens=True
+        )
+        generations.extend(
+            chunk_generations(decoded, len(batch), args.samples_per_item)
+        )
+        done = len(generations)
+        if done == total or done % 16 < args.batch_size:
+            print(
+                f"[synth_self] {done}/{total} ({time.perf_counter() - t0:.1f}s)",
+                flush=True,
+            )
 
     records = score_records(items, generations, extract_answer_for_group)
     kept = select_synthetic(records, per_item_cap=args.per_item_cap)
@@ -133,6 +172,7 @@ def main() -> None:
         "aligner_id": args.aligner_id,
         "samples_per_item": args.samples_per_item,
         "per_item_cap": args.per_item_cap,
+        "batch_size": args.batch_size,
         "temperature": args.temperature,
         "seed": args.seed,
         "stats": stats,
