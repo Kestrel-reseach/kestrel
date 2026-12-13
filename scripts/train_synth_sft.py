@@ -79,7 +79,7 @@ def main() -> None:
 
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
-        torch.manual_seed_all(args.seed)
+        torch.cuda.manual_seed_all(args.seed)
 
     if not args.synthetic.is_file():
         raise FileNotFoundError(f"Missing synthetic file: {args.synthetic}")
