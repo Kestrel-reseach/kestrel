@@ -80,8 +80,14 @@ def build_rows(
     return rows
 
 
-def make_reward_fn(extractor: Callable) -> Callable[..., list[float]]:
-    """Create a TRL-compatible reward function using the frozen extractor."""
+def make_reward_fn(
+    extractor: Callable, *, hybrid: bool = False
+) -> Callable[..., list[float]]:
+    """Create a TRL-compatible reward function using the frozen extractor.
+
+    With ``hybrid=True`` rewards use the outcome + process bonus from
+    ``kestrel.process_rewards``; the default outcome-only reward is unchanged.
+    """
     from kestrel.phase1_rewards import reward_batch
 
     def reward_fn(completions: list[str], **columns: Any) -> list[float]:
@@ -99,6 +105,10 @@ def make_reward_fn(extractor: Callable) -> Callable[..., list[float]]:
                     "metadata": metadata or {},
                 }
             )
+        if hybrid:
+            from kestrel.process_rewards import hybrid_reward_batch
+
+            return hybrid_reward_batch(items, completions, extractor=extractor)
         return reward_batch(items, completions, extractor=extractor)
 
     return reward_fn
@@ -129,6 +139,18 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=20260102)
     parser.add_argument("--limit-per-group", type=int, default=None)
     parser.add_argument("--checkpoint-steps", type=int, default=25)
+    parser.add_argument(
+        "--hybrid-reward",
+        action="store_true",
+        help="Use outcome + process bonus rewards (default: outcome-only).",
+    )
+    parser.add_argument(
+        "--base-model-dir",
+        type=Path,
+        default=None,
+        help="Optional local/base model dir to start from instead of MODEL_ID "
+        "(e.g. a merged SynthSelf SFT checkpoint). Adapter training unchanged.",
+    )
     args = parser.parse_args()
 
     # Unsloth patches transformers at import time, so it must come first.
@@ -161,7 +183,9 @@ def main() -> None:
     out_dir = _private_dir() / "phase1_grpo"
     out_dir.mkdir(parents=True, exist_ok=True)
     config = {
-        "model_id": MODEL_ID,
+        "model_id": str(args.base_model_dir or MODEL_ID),
+        "base_model_id": MODEL_ID,
+        "hybrid_reward": args.hybrid_reward,
         "context_length": CONTEXT_LENGTH,
         "seed": args.seed,
         "max_steps": args.max_steps,
@@ -176,7 +200,7 @@ def main() -> None:
     )
 
     model, tokenizer = FastLanguageModel.from_pretrained(
-        MODEL_ID,
+        str(args.base_model_dir or MODEL_ID),
         max_seq_length=CONTEXT_LENGTH,
         load_in_4bit=True,
         dtype=None,
@@ -208,7 +232,7 @@ def main() -> None:
     )
     trainer = GRPOTrainer(
         model=model,
-        reward_funcs=make_reward_fn(default_extractor()),
+        reward_funcs=make_reward_fn(default_extractor(), hybrid=args.hybrid_reward),
         args=training_args,
         train_dataset=dataset,
         processing_class=tokenizer,
