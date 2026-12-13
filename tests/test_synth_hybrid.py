@@ -58,3 +58,15 @@ def test_train_synth_sft_uses_cuda_manual_seed_all() -> None:
     ).read_text(encoding="utf-8")
     assert "torch.manual_seed_all(" not in source
     assert "torch.cuda.manual_seed_all(" in source
+
+
+def test_chunk_generations_groups_batches() -> None:
+    import pytest
+    from scripts.generate_synth_self import chunk_generations
+
+    grouped = chunk_generations(
+        ["a1", "a2", "b1", "b2"], batch_len=2, samples_per_item=2
+    )
+    assert grouped == [["a1", "a2"], ["b1", "b2"]]
+    with pytest.raises(RuntimeError, match="Expected 4 generations"):
+        chunk_generations(["only_one"], batch_len=2, samples_per_item=2)
