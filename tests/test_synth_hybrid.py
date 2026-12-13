@@ -48,3 +48,13 @@ def test_hybrid_reward_code_block_counts_as_work() -> None:
     # Fenced text does not equal the bare target, so no outcome reward fires.
     assert hybrid_reward(item, completion, extractor=_extractor) == 0.0
     assert has_intermediate_work(item, completion) is True
+
+
+def test_train_synth_sft_uses_cuda_manual_seed_all() -> None:
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parent.parent / "scripts" / "train_synth_sft.py"
+    ).read_text(encoding="utf-8")
+    assert "torch.manual_seed_all(" not in source
+    assert "torch.cuda.manual_seed_all(" in source
