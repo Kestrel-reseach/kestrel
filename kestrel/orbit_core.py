@@ -45,6 +45,24 @@ def embedding_params(cfg: OrbitConfig) -> int:
     return cfg.vocab * cfg.d_model + cfg.max_seq * cfg.d_model
 
 
+def sandwich_unique_blocks(cfg: OrbitConfig) -> int:
+    """Unique blocks in a sandwich variant (prelude + shared core + coda)."""
+    if cfg.loop_count > cfg.n_layers_total:
+        raise ValueError("loop_count cannot exceed total layers")
+    return 1 + (cfg.n_layers_total - cfg.loop_count)
+
+
+def b1_plain_layers(cfg: OrbitConfig) -> int:
+    """Plain-stack layer count whose unique params match the sandwich O2.
+
+    B1 is a plain hybrid with exactly as many unique blocks as the sandwich
+    core has unique blocks, so G-O1 compares at matched unique parameters
+    (embeddings identical). Executed blocks/FLOPs then differ by design and
+    are covered by the B0 matched-FLOPs control.
+    """
+    return sandwich_unique_blocks(cfg)
+
+
 def variant_accounting(cfg: OrbitConfig, variant: str) -> dict[str, int]:
     """Return unique params and effective FLOPs/token for a pilot variant.
 
