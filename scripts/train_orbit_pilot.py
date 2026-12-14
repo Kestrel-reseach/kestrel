@@ -78,6 +78,10 @@ def build_pilot_model(cfg: OrbitConfig, variant: str) -> Any:
             super().__init__()
             self.embed = nn.Embedding(cfg.vocab, cfg.d_model)
             self.pos = nn.Embedding(cfg.max_seq, cfg.d_model)
+            # GPT-style small init; default N(0,1) embedding (tied to the
+            # lm_head) otherwise makes step-1 logits/loss enormous.
+            nn.init.normal_(self.embed.weight, std=0.02)
+            nn.init.normal_(self.pos.weight, std=0.02)
             self.variant = variant
             if self.variant in ("B0", "B1"):
                 self.blocks = nn.ModuleList(Block() for _ in range(cfg.n_layers_total))
