@@ -8,8 +8,10 @@ import pytest
 
 from kestrel.orbit_core import (
     OrbitConfig,
+    b1_plain_layers,
     block_params,
     matched_pairs,
+    sandwich_unique_blocks,
     variant_accounting,
 )
 
@@ -77,3 +79,22 @@ def test_pilot_model_has_zero_future_token_leakage() -> None:
         with torch.no_grad():
             diff = (model(x1)[0, 0] - model(x2)[0, 0]).abs().max().item()
         assert diff == 0.0, f"{variant} leaked future token into position 0: {diff}"
+
+
+def test_b1_plain_layers_match_sandwich_unique_params() -> None:
+    cfg = OrbitConfig(
+        vocab=32768,
+        d_model=768,
+        n_layers_total=12,
+        n_heads=12,
+        d_ff=3072,
+        max_seq=512,
+        loop_count=6,
+    )
+    assert sandwich_unique_blocks(cfg) == 7
+    layers = b1_plain_layers(cfg)
+    assert layers == 7
+    o2 = variant_accounting(cfg, "O2")["unique_params"]
+    block = block_params(cfg)
+    embed = cfg.vocab * cfg.d_model + cfg.max_seq * cfg.d_model
+    assert embed + layers * block == o2
