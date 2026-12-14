@@ -15,6 +15,7 @@ import argparse
 import json
 import random
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -42,47 +43,10 @@ def encode(text: str, vocab: dict[str, int]) -> list[int]:
     return [vocab.get(word, 0) for word in text.split()]
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--corpus", type=Path, required=True, help="UTF-8 text file.")
-    parser.add_argument(
-        "--variant", default="B0", choices=("B0", "B1", "O1", "O2", "O3")
-    )
-    parser.add_argument("--steps", type=int, default=2000)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--seq-len", type=int, default=128)
-    parser.add_argument("--vocab-size", type=int, default=8192)
-    parser.add_argument("--d-model", type=int, default=256)
-    parser.add_argument("--n-layers", type=int, default=8)
-    parser.add_argument("--loop-count", type=int, default=3)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
-    parser.add_argument("--seed", type=int, default=20260102)
-    parser.add_argument("--heldout-frac", type=float, default=0.02)
-    args = parser.parse_args()
-
+def build_pilot_model(cfg: OrbitConfig, variant: str) -> Any:
+    """Construct an Orbit-Core pilot LM with causal self-attention masking."""
     import torch
     import torch.nn as nn
-    import torch.nn.functional as F
-
-    torch.manual_seed(args.seed)
-    random.seed(args.seed)
-
-    text = args.corpus.read_text(encoding="utf-8", errors="ignore")
-    vocab = build_vocab([text], args.vocab_size)
-    cfg = OrbitConfig(
-        vocab=len(vocab),
-        d_model=args.d_model,
-        n_layers_total=args.n_layers,
-        max_seq=args.seq_len,
-        loop_count=args.loop_count,
-    )
-    tokens = encode(text, vocab)
-    if len(tokens) < args.seq_len * 4:
-        raise RuntimeError(f"corpus too small: {len(tokens)} tokens")
-    split = int(len(tokens) * (1 - args.heldout_frac))
-    train_tokens, held_tokens = tokens[:split], tokens[split:]
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
 
     class Block(nn.Module):
         def __init__(self) -> None:
@@ -100,7 +64,12 @@ def main() -> None:
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             h = self.ln1(x)
-            a, _ = self.attn(h, h, h, need_weights=False)
+            mask = nn.Transformer.generate_square_subsequent_mask(
+                h.shape[1], device=h.device, dtype=h.dtype
+            )
+            a, _ = self.attn(
+                h, h, h, need_weights=False, attn_mask=mask, is_causal=True
+            )
             x = x + a
             return x + self.mlp(self.ln2(x))
 
@@ -109,7 +78,7 @@ def main() -> None:
             super().__init__()
             self.embed = nn.Embedding(cfg.vocab, cfg.d_model)
             self.pos = nn.Embedding(cfg.max_seq, cfg.d_model)
-            self.variant = args.variant
+            self.variant = variant
             if self.variant in ("B0", "B1"):
                 self.blocks = nn.ModuleList(Block() for _ in range(cfg.n_layers_total))
             elif self.variant == "O3":
@@ -150,7 +119,52 @@ def main() -> None:
                     x = block(x)
             return self.head(self.ln_f(x))
 
-    model = OrbitLM().to(device)
+    return OrbitLM()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--corpus", type=Path, required=True, help="UTF-8 text file.")
+    parser.add_argument(
+        "--variant", default="B0", choices=("B0", "B1", "O1", "O2", "O3")
+    )
+    parser.add_argument("--steps", type=int, default=2000)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--seq-len", type=int, default=128)
+    parser.add_argument("--vocab-size", type=int, default=8192)
+    parser.add_argument("--d-model", type=int, default=256)
+    parser.add_argument("--n-layers", type=int, default=8)
+    parser.add_argument("--loop-count", type=int, default=3)
+    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--seed", type=int, default=20260102)
+    parser.add_argument("--heldout-frac", type=float, default=0.02)
+    args = parser.parse_args()
+
+    import torch
+    import torch.nn.functional as F
+
+    torch.manual_seed(args.seed)
+    random.seed(args.seed)
+
+    text = args.corpus.read_text(encoding="utf-8", errors="ignore")
+    vocab = build_vocab([text], args.vocab_size)
+    cfg = OrbitConfig(
+        vocab=len(vocab),
+        d_model=args.d_model,
+        n_layers_total=args.n_layers,
+        max_seq=args.seq_len,
+        loop_count=args.loop_count,
+    )
+    tokens = encode(text, vocab)
+    if len(tokens) < args.seq_len * 4:
+        raise RuntimeError(f"corpus too small: {len(tokens)} tokens")
+    split = int(len(tokens) * (1 - args.heldout_frac))
+    train_tokens, held_tokens = tokens[:split], tokens[split:]
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device_name = torch.cuda.get_device_name(0) if device == "cuda" else "cpu"
+
+    model = build_pilot_model(cfg, args.variant).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
 
     def batch(toks: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -178,6 +192,7 @@ def main() -> None:
         model.train()
         return round(sum(losses) / len(losses), 4)
 
+    t0 = time.perf_counter()
     history: list[dict[str, Any]] = []
     model.train()
     for step in range(1, args.steps + 1):
@@ -195,12 +210,16 @@ def main() -> None:
             history.append(row)
             print(row, flush=True)
 
+    wall_time_sec = round(time.perf_counter() - t0, 2)
     out_dir = _private_dir() / "orbit_pilot"
     out_dir.mkdir(parents=True, exist_ok=True)
     config = {
         "step": "orbit_pilot_30m_debug",
         "git_commit": _git_rev(REPO_ROOT),
         "variant": args.variant,
+        "device": device,
+        "device_name": device_name,
+        "wall_time_sec": wall_time_sec,
         "config": {
             "vocab": cfg.vocab,
             "d_model": cfg.d_model,
@@ -210,6 +229,7 @@ def main() -> None:
             "batch_size": args.batch_size,
             "seq_len": args.seq_len,
             "seed": args.seed,
+            "corpus_tokens": len(tokens),
             "train_tokens": len(train_tokens),
             "heldout_tokens": len(held_tokens),
         },
