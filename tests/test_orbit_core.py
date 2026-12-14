@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from kestrel.orbit_core import (
@@ -43,3 +45,35 @@ def test_invalid_variant_and_loops_raise() -> None:
         variant_accounting(cfg, "X9")
     with pytest.raises(ValueError, match="loop_count"):
         variant_accounting(OrbitConfig(n_layers_total=2, loop_count=3), "O1")
+
+
+def test_pilot_script_uses_causal_attention_mask() -> None:
+    source = (
+        Path(__file__).resolve().parent.parent / "scripts" / "train_orbit_pilot.py"
+    ).read_text(encoding="utf-8")
+    assert "is_causal=True" in source
+    assert "attn_mask=" in source
+
+
+def test_pilot_model_has_zero_future_token_leakage() -> None:
+    torch = pytest.importorskip("torch")
+    from scripts.train_orbit_pilot import build_pilot_model
+
+    cfg = OrbitConfig(
+        vocab=32,
+        d_model=16,
+        n_layers_total=4,
+        n_heads=2,
+        d_ff=32,
+        max_seq=8,
+        loop_count=2,
+    )
+    x1 = torch.randint(0, cfg.vocab, (1, 8))
+    x2 = x1.clone()
+    x2[0, 1] = (x2[0, 1] + 1) % cfg.vocab
+    for variant in ("B0", "O1", "O2", "O3"):
+        model = build_pilot_model(cfg, variant)
+        model.eval()
+        with torch.no_grad():
+            diff = (model(x1)[0, 0] - model(x2)[0, 0]).abs().max().item()
+        assert diff == 0.0, f"{variant} leaked future token into position 0: {diff}"
