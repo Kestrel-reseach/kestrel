@@ -86,6 +86,12 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--limit-per-group", type=int, default=None)
     parser.add_argument("--seed", type=int, default=20260102)
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Output dir (default: private synth_self). Use a v2 dir to preserve S1 artifacts.",
+    )
     args = parser.parse_args()
     if args.batch_size <= 0:
         raise ValueError("--batch-size must be positive")
@@ -158,7 +164,7 @@ def main() -> None:
     kept = select_synthetic(records, per_item_cap=args.per_item_cap)
     stats = selection_stats(records, kept)
 
-    out_dir = _private_dir() / "synth_self"
+    out_dir = args.out_dir or (_private_dir() / "synth_self")
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_path = out_dir / "synthetic_raw.jsonl"
     kept_path = out_dir / "synthetic_kept.jsonl"
