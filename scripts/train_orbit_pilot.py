@@ -43,6 +43,11 @@ def encode(text: str, vocab: dict[str, int]) -> list[int]:
     return [vocab.get(word, 0) for word in text.split()]
 
 
+def resolve_d_ff(d_model: int, d_ff: int | None = None) -> int:
+    """Resolve MLP hidden width (default 4 * d_model when --d-ff is unset)."""
+    return d_ff if d_ff is not None else 4 * d_model
+
+
 def build_pilot_model(cfg: OrbitConfig, variant: str) -> Any:
     """Construct an Orbit-Core pilot LM with causal self-attention masking."""
     import torch
@@ -137,6 +142,7 @@ def main() -> None:
     parser.add_argument("--seq-len", type=int, default=128)
     parser.add_argument("--vocab-size", type=int, default=8192)
     parser.add_argument("--d-model", type=int, default=256)
+    parser.add_argument("--d-ff", type=int, default=None)
     parser.add_argument("--n-layers", type=int, default=8)
     parser.add_argument("--loop-count", type=int, default=3)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
@@ -155,6 +161,7 @@ def main() -> None:
     cfg = OrbitConfig(
         vocab=len(vocab),
         d_model=args.d_model,
+        d_ff=resolve_d_ff(args.d_model, args.d_ff),
         n_layers_total=args.n_layers,
         max_seq=args.seq_len,
         loop_count=args.loop_count,
@@ -227,6 +234,7 @@ def main() -> None:
         "config": {
             "vocab": cfg.vocab,
             "d_model": cfg.d_model,
+            "d_ff": cfg.d_ff,
             "n_layers_total": cfg.n_layers_total,
             "loop_count": cfg.loop_count,
             "steps": args.steps,
