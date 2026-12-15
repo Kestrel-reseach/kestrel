@@ -98,3 +98,25 @@ def test_b1_plain_layers_match_sandwich_unique_params() -> None:
     block = block_params(cfg)
     embed = cfg.vocab * cfg.d_model + cfg.max_seq * cfg.d_model
     assert embed + layers * block == o2
+
+
+def test_scale_preview_d_ff_matches_42m_accounting() -> None:
+    from scripts.train_orbit_pilot import resolve_d_ff
+
+    assert resolve_d_ff(256) == 1024
+    assert resolve_d_ff(512) == 2048
+    assert resolve_d_ff(512, 1536) == 1536
+    cfg = OrbitConfig(
+        vocab=8192,
+        d_model=512,
+        d_ff=resolve_d_ff(512),
+        n_layers_total=12,
+        max_seq=128,
+        loop_count=4,
+    )
+    rows = matched_pairs(cfg)
+    assert rows["B0"]["unique_params"] == 42033152
+    assert rows["O2"]["unique_params"] == 32589824
+    assert rows["B0"]["flops_per_token"] == 84066304
+    assert rows["O2"]["flops_per_token"] == 84066304
+    assert b1_plain_layers(cfg) == 9
