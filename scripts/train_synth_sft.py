@@ -68,6 +68,12 @@ def main() -> None:
     parser.add_argument("--epochs", type=float, default=1.0)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=20260102)
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Output dir (default: private synth_self_sft). Use a v2 dir to preserve S1 adapter.",
+    )
     args = parser.parse_args()
 
     # Unsloth patches transformers at import time, so it must come first.
@@ -99,7 +105,7 @@ def main() -> None:
         for item in load_train_items(path, groups=(path.stem,)):
             items_by_id[str(item["item_id"])] = item
 
-    out_dir = _private_dir() / "synth_self_sft"
+    out_dir = args.out_dir or (_private_dir() / "synth_self_sft")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     model, tokenizer = FastLanguageModel.from_pretrained(
