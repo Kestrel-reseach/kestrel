@@ -49,3 +49,16 @@ def test_answer_question_end_to_end_shape() -> None:
     assert row["retrieval_hits"] == 1
     assert row["tokens_generated"] == 3
     assert row["latency_ms"] >= 0
+
+
+def test_answer_question_forwards_max_tokens() -> None:
+    seen: list[int] = []
+
+    class _CaptureLLM(_FakeLLM):
+        def create_completion(self, **kwargs: Any) -> dict[str, Any]:
+            seen.append(int(kwargs["max_tokens"]))
+            return super().create_completion(**kwargs)
+
+    answer_question(_CaptureLLM(), "q?", _FakeRetriever())
+    answer_question(_CaptureLLM(), "q?", _FakeRetriever(), max_tokens=200)
+    assert seen == [128, 200]
