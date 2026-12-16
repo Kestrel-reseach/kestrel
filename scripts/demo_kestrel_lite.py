@@ -77,6 +77,7 @@ def main() -> None:
         help="BM25 corpus JSONL; repeatable. Defaults to the private wiki+fictional pair.",
     )
     parser.add_argument("--question", action="append", default=None)
+    parser.add_argument("--max-tokens", type=int, default=128)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -95,7 +96,10 @@ def main() -> None:
     llm = Llama(model_path=str(args.gguf), n_ctx=2048, n_gpu_layers=-1, verbose=False)
 
     questions = args.question or list(DEFAULT_QUESTIONS)
-    results = [answer_question(llm, q, retriever) for q in questions]
+    results = [
+        answer_question(llm, q, retriever, max_tokens=args.max_tokens)
+        for q in questions
+    ]
     for row in results:
         print(f"Q: {row['question']}")
         print(
