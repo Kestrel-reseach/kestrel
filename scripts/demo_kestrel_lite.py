@@ -43,14 +43,19 @@ def assemble_prompt(
 
 
 def answer_question(
-    llm: Any, question: str, retriever: Any, *, top_k: int = 1
+    llm: Any,
+    question: str,
+    retriever: Any,
+    *,
+    top_k: int = 1,
+    max_tokens: int = 128,
 ) -> dict[str, Any]:
     """Answer one question with top-k retrieval; returns answer + telemetry."""
     hits = retriever.retrieve(question, top_k=top_k)
     prompt = assemble_prompt(question, hits, top_k=top_k)
     t0 = time.perf_counter()
     result = llm.create_completion(
-        prompt=prompt, max_tokens=64, temperature=0.0, stop=["\n"]
+        prompt=prompt, max_tokens=max_tokens, temperature=0.0, stop=["\n"]
     )
     wall_ms = (time.perf_counter() - t0) * 1000.0
     text = str(result["choices"][0]["text"]).strip()
