@@ -134,3 +134,40 @@ def test_encode_with_tokenizer_uses_line_chunks() -> None:
             return _FakeEncoding([len(word) for word in line.split()])
 
     assert encode_with_tokenizer("a bb\nccc", _FakeTokenizer()) == [1, 2, 3]
+
+
+def test_pilot_model_grad_checkpoint_matches_outputs() -> None:
+    torch = pytest.importorskip("torch")
+    from scripts.train_orbit_pilot import build_pilot_model
+
+    cfg = OrbitConfig(
+        vocab=32,
+        d_model=16,
+        n_layers_total=4,
+        n_heads=2,
+        d_ff=32,
+        max_seq=8,
+        loop_count=2,
+    )
+    x = torch.randint(0, cfg.vocab, (2, 6))
+    torch.manual_seed(7)
+    plain = build_pilot_model(cfg, "O1", use_checkpoint=False)
+    torch.manual_seed(7)
+    ckpt = build_pilot_model(cfg, "O1", use_checkpoint=True)
+    plain.train()
+    ckpt.train()
+    out_plain = plain(x)
+    out_ckpt = ckpt(x)
+    assert torch.allclose(out_plain, out_ckpt)
+    out_ckpt.sum().backward()
+    assert ckpt.core.ln1.weight.grad is not None
+
+
+def test_pilot_script_adamw8bit_guard() -> None:
+    source = (
+        Path(__file__).resolve().parent.parent / "scripts" / "train_orbit_pilot.py"
+    ).read_text(encoding="utf-8")
+    assert "--grad-checkpoint" in source
+    assert "--adamw8bit" in source
+    assert "AdamW8bit" in source
+    assert "requires a CUDA device" in source

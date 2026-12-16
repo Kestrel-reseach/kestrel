@@ -57,10 +57,13 @@ def resolve_d_ff(d_model: int, d_ff: int | None = None) -> int:
     return d_ff if d_ff is not None else 4 * d_model
 
 
-def build_pilot_model(cfg: OrbitConfig, variant: str) -> Any:
+def build_pilot_model(
+    cfg: OrbitConfig, variant: str, *, use_checkpoint: bool = False
+) -> Any:
     """Construct an Orbit-Core pilot LM with causal self-attention masking."""
     import torch
     import torch.nn as nn
+    from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
     class Block(nn.Module):
         def __init__(self) -> None:
@@ -114,27 +117,33 @@ def build_pilot_model(cfg: OrbitConfig, variant: str) -> Any:
             self.ln_f = nn.LayerNorm(cfg.d_model)
             self.head = nn.Linear(cfg.d_model, cfg.vocab, bias=False)
             self.head.weight = self.embed.weight
+            self.use_checkpoint = use_checkpoint
+
+        def _run_block(self, block: nn.Module, x: torch.Tensor) -> torch.Tensor:
+            if self.use_checkpoint and self.training and torch.is_grad_enabled():
+                return grad_checkpoint(block, x, use_reentrant=False)
+            return block(x)
 
         def forward(self, idx: torch.Tensor) -> torch.Tensor:
             pos = torch.arange(idx.shape[1], device=idx.device)
             x = self.embed(idx) + self.pos(pos)[None, :, :]
             if self.variant in ("B0", "B1"):
                 for block in self.blocks:
-                    x = block(x)
+                    x = self._run_block(block, x)
             elif self.variant == "O3":
                 for _ in range(cfg.n_layers_total):
-                    x = self.core(x)
+                    x = self._run_block(self.core, x)
             else:
                 for block in self.prelude:
-                    x = block(x)
+                    x = self._run_block(block, x)
                 injected = x
                 loops = cfg.loop_count
                 if self.variant == "O2" and self.training:
                     loops = random.randint(1, cfg.loop_count)
                 for _ in range(loops):
-                    x = self.core(x + injected)
+                    x = self._run_block(self.core, x + injected)
                 for block in self.coda:
-                    x = block(x)
+                    x = self._run_block(block, x)
             return self.head(self.ln_f(x))
 
     return OrbitLM()
@@ -165,6 +174,16 @@ def main() -> None:
     )
     parser.add_argument(
         "--bf16", action="store_true", help="Autocast forward in bfloat16 on CUDA."
+    )
+    parser.add_argument(
+        "--grad-checkpoint",
+        action="store_true",
+        help="Recompute Block activations on backward to fit 125M inside 4 GB VRAM.",
+    )
+    parser.add_argument(
+        "--adamw8bit",
+        action="store_true",
+        help="Use bitsandbytes AdamW8bit optimizer states on CUDA (~700 MiB saved at 125M).",
     )
     args = parser.parse_args()
 
@@ -203,8 +222,17 @@ def main() -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     device_name = torch.cuda.get_device_name(0) if device == "cuda" else "cpu"
 
-    model = build_pilot_model(cfg, args.variant).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    model = build_pilot_model(
+        cfg, args.variant, use_checkpoint=args.grad_checkpoint
+    ).to(device)
+    if args.adamw8bit:
+        import bitsandbytes as bnb  # type: ignore[import-untyped]
+
+        if device != "cuda":
+            raise RuntimeError("--adamw8bit requires a CUDA device")
+        opt: Any = bnb.optim.AdamW8bit(model.parameters(), lr=args.learning_rate)
+    else:
+        opt = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
 
     def batch(toks: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
         starts = [
@@ -282,6 +310,8 @@ def main() -> None:
             "heldout_tokens": len(held_tokens),
             "tokenizer": tokenizer_mode,
             "bf16": bool(args.bf16),
+            "grad_checkpoint": bool(args.grad_checkpoint),
+            "adamw8bit": bool(args.adamw8bit),
         },
         "accounting": matched_pairs(cfg),
         "history": history,
