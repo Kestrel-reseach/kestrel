@@ -43,6 +43,15 @@ def encode(text: str, vocab: dict[str, int]) -> list[int]:
     return [vocab.get(word, 0) for word in text.split()]
 
 
+def encode_with_tokenizer(text: str, tokenizer: Any) -> list[int]:
+    """Encode corpus text line-by-line with a ``tokenizers``-style tokenizer."""
+    ids: list[int] = []
+    for line in text.splitlines():
+        if line.strip():
+            ids.extend(int(i) for i in tokenizer.encode(line).ids)
+    return ids
+
+
 def resolve_d_ff(d_model: int, d_ff: int | None = None) -> int:
     """Resolve MLP hidden width (default 4 * d_model when --d-ff is unset)."""
     return d_ff if d_ff is not None else 4 * d_model
@@ -148,6 +157,15 @@ def main() -> None:
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=20260102)
     parser.add_argument("--heldout-frac", type=float, default=0.02)
+    parser.add_argument(
+        "--bpe-tokenizer",
+        type=Path,
+        default=None,
+        help="Optional tokenizers JSON (e.g. 32k BPE). Default: word-level vocab.",
+    )
+    parser.add_argument(
+        "--bf16", action="store_true", help="Autocast forward in bfloat16 on CUDA."
+    )
     args = parser.parse_args()
 
     import torch
@@ -157,16 +175,26 @@ def main() -> None:
     random.seed(args.seed)
 
     text = args.corpus.read_text(encoding="utf-8", errors="ignore")
-    vocab = build_vocab([text], args.vocab_size)
+    if args.bpe_tokenizer is not None:
+        from tokenizers import Tokenizer
+
+        bpe = Tokenizer.from_file(str(args.bpe_tokenizer))
+        tokens = encode_with_tokenizer(text, bpe)
+        vocab_size = int(bpe.get_vocab_size())
+        tokenizer_mode = f"bpe:{args.bpe_tokenizer.name}"
+    else:
+        vocab = build_vocab([text], args.vocab_size)
+        tokens = encode(text, vocab)
+        vocab_size = len(vocab)
+        tokenizer_mode = "word"
     cfg = OrbitConfig(
-        vocab=len(vocab),
+        vocab=vocab_size,
         d_model=args.d_model,
         d_ff=resolve_d_ff(args.d_model, args.d_ff),
         n_layers_total=args.n_layers,
         max_seq=args.seq_len,
         loop_count=args.loop_count,
     )
-    tokens = encode(text, vocab)
     if len(tokens) < args.seq_len * 4:
         raise RuntimeError(f"corpus too small: {len(tokens)} tokens")
     split = int(len(tokens) * (1 - args.heldout_frac))
@@ -189,10 +217,17 @@ def main() -> None:
         )
         return xs, ys
 
+    def autocast_ctx() -> Any:
+        import contextlib
+
+        if args.bf16 and device == "cuda":
+            return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+        return contextlib.nullcontext()
+
     def heldout_loss() -> float:
         model.eval()
         losses = []
-        with torch.no_grad():
+        with torch.no_grad(), autocast_ctx():
             for _ in range(10):
                 xs, ys = batch(held_tokens)
                 losses.append(
@@ -208,7 +243,8 @@ def main() -> None:
     model.train()
     for step in range(1, args.steps + 1):
         xs, ys = batch(train_tokens)
-        loss = F.cross_entropy(model(xs).reshape(-1, cfg.vocab), ys.reshape(-1))
+        with autocast_ctx():
+            loss = F.cross_entropy(model(xs).reshape(-1, cfg.vocab), ys.reshape(-1))
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -244,6 +280,8 @@ def main() -> None:
             "corpus_tokens": len(tokens),
             "train_tokens": len(train_tokens),
             "heldout_tokens": len(held_tokens),
+            "tokenizer": tokenizer_mode,
+            "bf16": bool(args.bf16),
         },
         "accounting": matched_pairs(cfg),
         "history": history,

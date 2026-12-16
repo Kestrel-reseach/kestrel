@@ -120,3 +120,17 @@ def test_scale_preview_d_ff_matches_42m_accounting() -> None:
     assert rows["B0"]["flops_per_token"] == 84066304
     assert rows["O2"]["flops_per_token"] == 84066304
     assert b1_plain_layers(cfg) == 9
+
+
+def test_encode_with_tokenizer_uses_line_chunks() -> None:
+    from scripts.train_orbit_pilot import encode_with_tokenizer
+
+    class _FakeEncoding:
+        def __init__(self, ids: list[int]) -> None:
+            self.ids = ids
+
+    class _FakeTokenizer:
+        def encode(self, line: str) -> _FakeEncoding:
+            return _FakeEncoding([len(word) for word in line.split()])
+
+    assert encode_with_tokenizer("a bb\nccc", _FakeTokenizer()) == [1, 2, 3]
