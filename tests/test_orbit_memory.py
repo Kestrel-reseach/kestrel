@@ -127,6 +127,19 @@ def test_fast_memory_index_persists_knowledge_store_and_retrieves_fact(
     assert res == [[target_idx + 1, target_idx + 2, target_idx + 3, 0, 0]]
 
 
+def test_fast_memory_index_handles_punctuation_and_stopwords(
+    tmp_path: Path,
+) -> None:
+    seen, unseen = build_synthetic_fact_dataset(seed=19, n_seen=120, n_unseen=60)
+    all_facts = seen + unseen
+    chunks = [Chunk(f.fact_id, f.fact_text, f.split) for f in all_facts]
+    tok_ids = [[idx + 10] for idx in range(len(chunks))]
+    index = FastMemoryIndex(tmp_path / "bm25_store", chunks, tok_ids, mem_len=2)
+    hits = index.lookup_token_ids([f.question for f in unseen])
+    correct = sum(1 for i, got in enumerate(hits) if got == [len(seen) + i + 10, 0])
+    assert correct == len(unseen)
+
+
 def test_variant_memory_accounting_orders_arms_cleanly() -> None:
     cfg = OrbitConfig(
         vocab=32768, d_model=512, d_ff=2048, n_layers_total=12, n_heads=8, loop_count=4
