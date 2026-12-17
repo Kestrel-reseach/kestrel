@@ -19,6 +19,8 @@ from __future__ import annotations
 import hashlib
 import math
 import random
+import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -233,12 +235,20 @@ def load_corpus_texts(path: Path) -> list[str]:
     return [raw_text]
 
 
+_BM25_TOK = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def _tokenize_bm25(text: str) -> list[str]:
+    """Lowercase alphanumeric tokenizer preserving hyphenated entity IDs."""
+    return _BM25_TOK.findall(text.lower())
+
+
 class FastMemoryIndex:
-    """KnowledgeStore-backed SSD index with cached normalized vectors for fast batch lookup.
+    """KnowledgeStore-backed SSD index with cached BM25 inverted postings for batch lookup.
 
     Persists chunks and vectors via ``kestrel.knowledge_store.KnowledgeStore`` on disk,
-    and caches chunk token IDs + normalized hash vectors so training/eval loops run
-    without per-step file I/O overhead.
+    and builds an in-memory BM25 inverted index using punctuation-clean tokens so
+    entity identifiers match reliably at O(query_terms) cost per lookup.
     """
 
     def __init__(
@@ -250,6 +260,8 @@ class FastMemoryIndex:
         mem_len: int = 24,
         dimension: int = 256,
         pad_id: int = 0,
+        k1: float = 1.5,
+        b: float = 0.75,
     ) -> None:
         if len(chunks) != len(chunk_token_ids):
             raise ValueError("chunks and chunk_token_ids must match in length")
@@ -269,23 +281,43 @@ class FastMemoryIndex:
                 clipped.extend([pad_id] * (mem_len - len(clipped)))
             padded.append(clipped)
         self.padded_token_ids = padded
-        self._bank_vectors = [list(self.vectorizer.vectorize(c.text)) for c in chunks]
-        self._bank_tensor: Any = None
+
+        tokenized_docs = [_tokenize_bm25(chunk.text) for chunk in chunks]
+        n_docs = len(tokenized_docs)
+        avgdl = max(sum(len(doc) for doc in tokenized_docs) / float(n_docs), 1.0)
+        df: Counter[str] = Counter()
+        for doc in tokenized_docs:
+            df.update(set(doc))
+
+        postings: dict[str, list[tuple[int, float]]] = {}
+        max_df = 0.25 * n_docs if n_docs >= 20 else float(n_docs)
+        for doc_idx, doc in enumerate(tokenized_docs):
+            dl = len(doc)
+            denom_base = k1 * (1.0 - b + b * (dl / avgdl))
+            for term, freq in Counter(doc).items():
+                doc_freq = df[term]
+                if doc_freq > max_df:
+                    continue
+                idf = math.log(1.0 + (n_docs - doc_freq + 0.5) / (doc_freq + 0.5))
+                weight = idf * (freq * (k1 + 1.0)) / (freq + denom_base)
+                postings.setdefault(term, []).append((doc_idx, weight))
+        self._postings = postings
 
     def lookup_token_ids(self, queries: list[str]) -> list[list[int]]:
-        """Retrieve the top-1 chunk's padded token IDs for each query string."""
-        import torch
-
+        """Retrieve the top-1 BM25 chunk's padded token IDs for each query string."""
         if not queries:
             return []
-        if self._bank_tensor is None:
-            self._bank_tensor = torch.tensor(self._bank_vectors, dtype=torch.float32)
-        q_mat = torch.tensor(
-            [list(self.vectorizer.vectorize(q)) for q in queries], dtype=torch.float32
-        )
-        scores = q_mat @ self._bank_tensor.T
-        best = torch.argmax(scores, dim=1).tolist()
-        return [self.padded_token_ids[i] for i in best]
+        results: list[list[int]] = []
+        for query in queries:
+            scores: dict[int, float] = {}
+            for term in set(_tokenize_bm25(query)):
+                for doc_idx, weight in self._postings.get(term, ()):
+                    scores[doc_idx] = scores.get(doc_idx, 0.0) + weight
+            best_idx = (
+                max(scores.items(), key=lambda kv: (kv[1], -kv[0]))[0] if scores else 0
+            )
+            results.append(self.padded_token_ids[best_idx])
+        return results
 
 
 def memory_adapter_params(cfg: OrbitConfig, *, max_mem_len: int = 64) -> int:

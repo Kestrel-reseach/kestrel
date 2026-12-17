@@ -89,13 +89,10 @@ def _build_memory_bank(
 
 
 def _encode_fact_example(
-    fact: SyntheticFact, tokenizer: Any, seq_len: int, rng: random.Random
+    fact: SyntheticFact, tokenizer: Any, seq_len: int
 ) -> tuple[list[int], list[int], str]:
-    """Build one padded (xs, ys, query_text) sample from a seen training fact."""
-    if rng.random() < 0.5:
-        text = f"{fact.fact_text}\n{fact.question} {fact.answer}"
-    else:
-        text = f"{fact.question} {fact.answer}"
+    """Build one padded (xs, ys, query_text) QA sample without inline fact text."""
+    text = f"{fact.question} {fact.answer}"
     ids = [int(i) for i in tokenizer.encode(text).ids][: seq_len + 1]
     if len(ids) < 2:
         raise ValueError(f"Encoded fact too short: {fact.fact_id}")
@@ -130,7 +127,7 @@ def _sample_mixed_batch(
     for _ in range(batch_size):
         if seen_facts and rng.random() < fact_fraction:
             fact = rng.choice(seen_facts)
-            x_seq, y_seq, query = _encode_fact_example(fact, tokenizer, seq_len, rng)
+            x_seq, y_seq, query = _encode_fact_example(fact, tokenizer, seq_len)
             xs_list.append(x_seq)
             ys_list.append(y_seq)
             queries.append(query)
@@ -303,12 +300,12 @@ def run_orbit_memory_experiment(
     loop_count: int = 4,
     learning_rate: float = 3e-4,
     seed: int = 20260102,
-    fact_fraction: float = 0.20,
-    n_seen_facts: int = 800,
+    fact_fraction: float = 0.25,
+    n_seen_facts: int = 4000,
     n_unseen_facts: int = 200,
     eval_seen_limit: int = 200,
     lambda_loop: float = 0.003,
-    lambda_mem: float = 0.002,
+    lambda_mem: float = 0.0008,
     gate_warmup_steps: int | None = None,
     bf16: bool = False,
     fp16: bool = False,
@@ -569,12 +566,12 @@ def main() -> None:
     parser.add_argument("--loop-count", type=int, default=4)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=20260102)
-    parser.add_argument("--fact-fraction", type=float, default=0.20)
-    parser.add_argument("--n-seen-facts", type=int, default=800)
+    parser.add_argument("--fact-fraction", type=float, default=0.25)
+    parser.add_argument("--n-seen-facts", type=int, default=4000)
     parser.add_argument("--n-unseen-facts", type=int, default=200)
     parser.add_argument("--eval-seen-limit", type=int, default=200)
     parser.add_argument("--lambda-loop", type=float, default=0.003)
-    parser.add_argument("--lambda-mem", type=float, default=0.002)
+    parser.add_argument("--lambda-mem", type=float, default=0.0008)
     parser.add_argument("--gate-warmup-steps", type=int, default=None)
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--fp16", action="store_true")
