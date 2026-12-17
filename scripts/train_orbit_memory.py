@@ -310,7 +310,8 @@ def run_orbit_memory_experiment(
     lambda_loop: float = 0.003,
     lambda_mem: float = 0.002,
     gate_warmup_steps: int | None = None,
-    bf16: bool = True,
+    bf16: bool = False,
+    fp16: bool = False,
     log_every: int = 500,
     ckpt_every: int = 5000,
     eval_batches: int = 40,
@@ -325,6 +326,8 @@ def run_orbit_memory_experiment(
 
     if variant not in VARIANTS:
         raise ValueError(f"Unknown variant {variant!r}; expected {VARIANTS}")
+    if bf16 and fp16:
+        raise ValueError("Specify at most one of bf16 or fp16")
 
     torch.manual_seed(seed)
     random.seed(seed)
@@ -369,10 +372,15 @@ def run_orbit_memory_experiment(
 
     model = build_orbit_memory_model(cfg, variant).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=learning_rate)
+    use_fp16 = bool(fp16 and device == "cuda")
+    use_bf16 = bool(bf16 and device == "cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
 
     def autocast_ctx() -> Any:
-        if bf16 and device == "cuda":
+        if use_bf16:
             return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+        if use_fp16:
+            return torch.autocast(device_type="cuda", dtype=torch.float16)
         return contextlib.nullcontext()
 
     warmup_steps = (
@@ -412,8 +420,13 @@ def run_orbit_memory_experiment(
         if not math_is_finite(float(loss.item())):
             raise RuntimeError(f"{variant} diverged at step {step}: loss={loss.item()}")
         opt.zero_grad()
-        loss.backward()
-        opt.step()
+        if use_fp16:
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+        else:
+            loss.backward()
+            opt.step()
 
         if step == 1 or step % log_every == 0 or step == steps:
             row = {
@@ -482,7 +495,8 @@ def run_orbit_memory_experiment(
         "variant": variant,
         "device": device,
         "device_name": device_name,
-        "bf16": bool(bf16 and device == "cuda"),
+        "bf16": use_bf16,
+        "fp16": use_fp16,
         "train_wall_sec": train_wall_sec,
         "tokens_seen": tokens_seen,
         "tokens_per_sec": round(tokens_seen / max(train_wall_sec, 1e-6), 1),
@@ -563,6 +577,7 @@ def main() -> None:
     parser.add_argument("--lambda-mem", type=float, default=0.002)
     parser.add_argument("--gate-warmup-steps", type=int, default=None)
     parser.add_argument("--bf16", action="store_true")
+    parser.add_argument("--fp16", action="store_true")
     parser.add_argument("--log-every", type=int, default=500)
     parser.add_argument("--ckpt-every", type=int, default=5000)
     parser.add_argument("--eval-batches", type=int, default=40)
@@ -594,6 +609,7 @@ def main() -> None:
         lambda_mem=args.lambda_mem,
         gate_warmup_steps=args.gate_warmup_steps,
         bf16=args.bf16,
+        fp16=args.fp16,
         log_every=args.log_every,
         ckpt_every=args.ckpt_every,
         eval_batches=args.eval_batches,

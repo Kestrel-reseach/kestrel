@@ -246,3 +246,20 @@ def test_train_orbit_memory_end_to_end_cpu_all_arms(tmp_path: Path) -> None:
         serialized = json.dumps(res)
         assert "quick brown fox" not in serialized
         assert unseen[0].entity not in serialized
+
+
+def test_train_orbit_memory_rejects_both_bf16_and_fp16(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    from scripts.train_orbit_memory import run_orbit_memory_experiment
+
+    with pytest.raises(ValueError, match="at most one"):
+        run_orbit_memory_experiment(
+            variant="O2",
+            train_corpus=tmp_path / "train.jsonl",
+            heldout_corpus=tmp_path / "heldout.jsonl",
+            bpe_tokenizer=tmp_path / "tok.json",
+            out_dir=tmp_path / "out",
+            bf16=True,
+            fp16=True,
+            steps=1,
+        )

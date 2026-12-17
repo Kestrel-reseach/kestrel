@@ -489,20 +489,30 @@ def build_orbit_memory_model(
             batch_sz, seq_len, _ = x.shape
 
             if self.training:
-                cum_halt = x.new_zeros((batch_sz, seq_len, 1))
-                remainders = x.new_ones((batch_sz, seq_len, 1))
-                out_acc = torch.zeros_like(x)
-                expected_loops = x.new_zeros((batch_sz, seq_len, 1))
-                active_steps = x.new_zeros((batch_sz, seq_len, 1))
-                mem_gate_sum = x.new_zeros((batch_sz, seq_len, 1))
+                cum_halt = torch.zeros(
+                    (batch_sz, seq_len, 1), device=x.device, dtype=torch.float32
+                )
+                remainders = torch.ones(
+                    (batch_sz, seq_len, 1), device=x.device, dtype=torch.float32
+                )
+                out_acc = torch.zeros_like(x, dtype=torch.float32)
+                expected_loops = torch.zeros(
+                    (batch_sz, seq_len, 1), device=x.device, dtype=torch.float32
+                )
+                active_steps = torch.zeros(
+                    (batch_sz, seq_len, 1), device=x.device, dtype=torch.float32
+                )
+                mem_gate_sum = torch.zeros(
+                    (batch_sz, seq_len, 1), device=x.device, dtype=torch.float32
+                )
                 cur = x
                 for step in range(cfg.loop_count):
                     still_running = remainders > 1e-6
-                    run_f = still_running.to(cur.dtype)
-                    cur = self.core(cur + injected)
-                    g_mem = torch.sigmoid(self.mem_gate(cur))
-                    cur = cur + g_mem * self.mem_attn(cur, mem_emb)
-                    p_halt = torch.sigmoid(self.halt_gate(cur))
+                    run_f = still_running.to(torch.float32)
+                    cur = self.core(cur + injected.to(cur.dtype))
+                    g_mem = torch.sigmoid(self.mem_gate(cur).float())
+                    cur = cur + g_mem.to(cur.dtype) * self.mem_attn(cur, mem_emb)
+                    p_halt = torch.sigmoid(self.halt_gate(cur).float())
                     is_last = step == cfg.loop_count - 1
                     halting_now = still_running & (
                         (cum_halt + p_halt) >= self.halt_threshold
@@ -513,11 +523,11 @@ def build_orbit_memory_model(
                         w = torch.where(halting_now, remainders, p_halt * run_f)
                     cum_halt = cum_halt + w
                     remainders = (remainders - w).clamp_min(0.0)
-                    out_acc = out_acc + w * cur
+                    out_acc = out_acc + w * cur.float()
                     expected_loops = expected_loops + float(step + 1) * w
                     active_steps = active_steps + run_f
                     mem_gate_sum = mem_gate_sum + g_mem * run_f
-                x = out_acc
+                x = out_acc.to(x.dtype)
                 mean_loops = expected_loops.mean()
                 mean_mem_gate = (mem_gate_sum / active_steps.clamp_min(1.0)).mean()
                 stats["mean_loops"] = mean_loops
@@ -528,25 +538,35 @@ def build_orbit_memory_model(
                 stats["eval_mem_rate"] = float(mean_mem_gate.item())
             else:
                 # True runtime early-exit + sparse memory skipping in eval mode.
-                cum_halt = x.new_zeros((batch_sz, seq_len, 1))
-                remainders = x.new_ones((batch_sz, seq_len, 1))
-                out_acc = torch.zeros_like(x)
-                token_loops = x.new_zeros((batch_sz, seq_len, 1))
+                cum_halt = torch.zeros(
+                    (batch_sz, seq_len, 1), device=x.device, dtype=torch.float32
+                )
+                remainders = torch.ones(
+                    (batch_sz, seq_len, 1), device=x.device, dtype=torch.float32
+                )
+                out_acc = torch.zeros_like(x, dtype=torch.float32)
+                token_loops = torch.zeros(
+                    (batch_sz, seq_len, 1), device=x.device, dtype=torch.float32
+                )
                 mem_calls = 0.0
                 mem_slots = 0.0
                 cur = x
                 for step in range(cfg.loop_count):
                     still_running = remainders > 1e-6
-                    run_f = still_running.to(cur.dtype)
-                    cur = self.core(cur + injected)
-                    g_mem = torch.sigmoid(self.mem_gate(cur))
+                    run_f = still_running.to(torch.float32)
+                    cur = self.core(cur + injected.to(cur.dtype))
+                    g_mem = torch.sigmoid(self.mem_gate(cur).float())
                     use_mem = (g_mem >= self.mem_threshold) & still_running
                     mem_calls += float(use_mem.sum().item())
                     mem_slots += float(run_f.sum().item())
                     if bool(use_mem.any()):
                         mem_delta = self.mem_attn(cur, mem_emb)
-                        cur = cur + (g_mem * use_mem.to(cur.dtype)) * mem_delta
-                    p_halt = torch.sigmoid(self.halt_gate(cur))
+                        cur = (
+                            cur
+                            + (g_mem * use_mem.to(torch.float32)).to(cur.dtype)
+                            * mem_delta
+                        )
+                    p_halt = torch.sigmoid(self.halt_gate(cur).float())
                     is_last = step == cfg.loop_count - 1
                     halting_now = still_running & (
                         (cum_halt + p_halt) >= self.halt_threshold
@@ -557,11 +577,11 @@ def build_orbit_memory_model(
                         w = torch.where(halting_now, remainders, p_halt * run_f)
                     cum_halt = cum_halt + w
                     remainders = (remainders - w).clamp_min(0.0)
-                    out_acc = out_acc + w * cur
+                    out_acc = out_acc + w * cur.float()
                     token_loops = token_loops + run_f
                     if not is_last and not bool((remainders > 1e-6).any()):
                         break
-                x = out_acc
+                x = out_acc.to(x.dtype)
                 mean_exec = float(token_loops.mean().item())
                 mem_rate = mem_calls / max(mem_slots, 1.0)
                 stats["mean_loops"] = token_loops.mean()
