@@ -270,11 +270,60 @@ def load_token_memmap(path: Path) -> Any:
 
 
 _BM25_TOK = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_BM25_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "can",
+        "did",
+        "do",
+        "does",
+        "for",
+        "from",
+        "has",
+        "have",
+        "how",
+        "i",
+        "in",
+        "is",
+        "it",
+        "me",
+        "my",
+        "of",
+        "on",
+        "or",
+        "please",
+        "tell",
+        "that",
+        "the",
+        "this",
+        "to",
+        "was",
+        "what",
+        "where",
+        "which",
+        "who",
+        "whom",
+        "why",
+        "will",
+        "with",
+        "you",
+        "your",
+    }
+)
 
 
 def _tokenize_bm25(text: str) -> list[str]:
-    """Lowercase alphanumeric tokenizer preserving hyphenated entity IDs."""
-    return _BM25_TOK.findall(text.lower())
+    """Lowercase alphanumeric tokenizer preserving hyphenated IDs and dropping stopwords."""
+    tokens = _BM25_TOK.findall(text.lower())
+    filtered = [tok for tok in tokens if tok not in _BM25_STOPWORDS]
+    return filtered or tokens
 
 
 class FastMemoryIndex:
@@ -347,8 +396,10 @@ class FastMemoryIndex:
         for query in queries:
             scores: dict[int, float] = {}
             for term in set(_tokenize_bm25(query)):
+                # Weight alphanumeric/numeric identifier terms above generic nouns.
+                q_weight = 2.0 if any(ch.isdigit() for ch in term) else 1.0
                 for doc_idx, weight in self._postings.get(term, ()):
-                    scores[doc_idx] = scores.get(doc_idx, 0.0) + weight
+                    scores[doc_idx] = scores.get(doc_idx, 0.0) + q_weight * weight
             best_idx = (
                 max(scores.items(), key=lambda kv: (kv[1], -kv[0]))[0] if scores else 0
             )
@@ -870,12 +921,25 @@ def build_synthetic_sft_examples(
     if n_facts + n_abstention == 0:
         raise ValueError("At least one synthetic SFT example is required")
     rng = random.Random(seed)
-    bank_facts = _generate_tagged_facts(
-        tag_prefix="SF", split="sft_fact", count=n_facts, rng=rng
+    all_sft = _generate_tagged_facts(
+        tag_prefix="S", split="sft_pool", count=n_facts + n_abstention, rng=rng
     )
-    absent_facts = _generate_tagged_facts(
-        tag_prefix="SA", split="sft_absent", count=n_abstention, rng=rng
-    )
+    # Shuffle before splitting so present and absent entities share identical
+    # tag prefixes and numeric ID distributions (preventing tag shortcuts).
+    rng.shuffle(all_sft)
+    bank_facts = [
+        SyntheticFact(
+            fact_id=f"sft_fact_{i:04d}",
+            split="sft_fact",
+            relation=f.relation,
+            entity=f.entity,
+            fact_text=f.fact_text,
+            question=f.question,
+            answer=f.answer,
+        )
+        for i, f in enumerate(all_sft[:n_facts])
+    ]
+    absent_facts = all_sft[n_facts:]
     examples: list[dict[str, str]] = []
     for idx, fact in enumerate(bank_facts):
         prompt = (
@@ -885,6 +949,7 @@ def build_synthetic_sft_examples(
             {
                 "prompt": prompt,
                 "response": fact.answer,
+                "relation": fact.relation,
                 "source": "synthetic_sft_grounded",
             }
         )
@@ -896,10 +961,61 @@ def build_synthetic_sft_examples(
             {
                 "prompt": prompt,
                 "response": abstention_answer.strip(),
+                "relation": fact.relation,
                 "source": "synthetic_sft_abstention",
             }
         )
     return bank_facts, examples
+
+
+def build_starter_chat_sft_examples(
+    *, seed: int = 20260501, count: int = 120
+) -> list[dict[str, str]]:
+    """Build deterministic short conversational and instruction-following SFT items."""
+    if count < 0:
+        raise ValueError("count must be non-negative")
+    if count == 0:
+        return []
+    rng = random.Random(seed)
+    base_pairs: list[tuple[str, str]] = [
+        ("Hello!", "Hello! How can I help you today?"),
+        ("Hi there.", "Hi! What would you like to check or build?"),
+        (
+            "Who are you?",
+            "I am Orbit-Memory, a compact local assistant with conditional memory lookup.",
+        ),
+        (
+            "What is today's live date?",
+            "Unknown — I do not have live clock or internet access.",
+        ),
+        (
+            "Can you browse the live web?",
+            "No — I answer from local memory and context without live web access.",
+        ),
+    ]
+    examples: list[dict[str, str]] = []
+    for idx in range(count):
+        if idx % 3 == 0:
+            a = rng.randint(2, 49)
+            b = rng.randint(2, 49)
+            prompt = f"Compute {a} + {b}."
+            response = str(a + b)
+        elif idx % 3 == 1:
+            city = rng.choice(_CITIES)
+            person = f"{rng.choice(_FIRST_NAMES)} {rng.choice(_LAST_NAMES)}"
+            entity = f"Note-{idx:04d}"
+            prompt = f"Context: {person} leads {entity} in {city}. Who leads {entity}?"
+            response = person
+        else:
+            prompt, response = base_pairs[idx % len(base_pairs)]
+        examples.append(
+            {
+                "prompt": prompt,
+                "response": response,
+                "source": "starter_chat_sft",
+            }
+        )
+    return examples
 
 
 def load_sft_records(path: Path) -> list[dict[str, str]]:

@@ -16,10 +16,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import random
 import sys
 import tempfile
 import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,7 @@ from kestrel.orbit_memory import (  # noqa: E402
     VARIANTS,
     FastMemoryIndex,
     SyntheticFact,
+    build_starter_chat_sft_examples,
     build_synthetic_sft_examples,
     encode_sft_pair,
     load_sft_records,
@@ -105,19 +108,44 @@ def _prepare_encoded_sft_pool(
     examples: list[dict[str, str]],
     tokenizer: Any,
     seq_len: int,
-) -> list[tuple[list[int], list[int], str]]:
+) -> list[dict[str, Any]]:
     def encode_fn(text: str) -> list[int]:
         return [int(i) for i in tokenizer.encode(text).ids]
 
-    pool: list[tuple[list[int], list[int], str]] = []
+    pool: list[dict[str, Any]] = []
     for ex in examples:
         xs, ys = encode_sft_pair(
             ex["prompt"], ex["response"], encode_fn, max_seq=seq_len
         )
-        pool.append((xs, ys, ex["prompt"]))
+        pool.append(
+            {
+                "xs": xs,
+                "ys": ys,
+                "query": ex["prompt"],
+                "source": ex.get("source", ""),
+                "relation": ex.get("relation", ""),
+            }
+        )
     if not pool:
         raise ValueError("Encoded SFT pool is empty")
     return pool
+
+
+def _compute_sft_lr(
+    *,
+    step: int,
+    total_steps: int,
+    base_lr: float,
+    warmup_steps: int,
+    min_lr_ratio: float,
+) -> float:
+    """Linear warmup followed by cosine decay down to min_lr_ratio * base_lr."""
+    if warmup_steps > 0 and step <= warmup_steps:
+        return base_lr * float(step) / float(warmup_steps)
+    decay_steps = max(1, total_steps - warmup_steps)
+    progress = min(1.0, float(max(0, step - warmup_steps)) / float(decay_steps))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
 
 
 def run_orbit_memory_sft(
@@ -133,11 +161,16 @@ def run_orbit_memory_sft(
     seq_len: int | None = None,
     mem_len: int = 24,
     learning_rate: float = 5e-5,
+    min_lr_ratio: float = 0.1,
+    warmup_steps: int | None = None,
+    grad_clip: float = 1.0,
     lambda_loop: float = 0.003,
     lambda_mem: float = 0.0008,
     prose_fraction: float = 0.0,
+    hard_neg_fraction: float = 0.5,
     synthetic_facts: int = 400,
     synthetic_abstentions: int = 200,
+    starter_chat_items: int = 0,
     abstention_answer: str = "Unknown",
     seed: int = 20260401,
     d_model: int | None = None,
@@ -171,9 +204,22 @@ def run_orbit_memory_sft(
         raise ValueError("steps and batch_size must be >= 1")
     if not (0.0 <= prose_fraction < 1.0):
         raise ValueError(f"prose_fraction must be in [0, 1), got {prose_fraction}")
+    if not (0.0 <= hard_neg_fraction <= 1.0):
+        raise ValueError(
+            f"hard_neg_fraction must be in [0, 1], got {hard_neg_fraction}"
+        )
+    if not (0.0 <= min_lr_ratio <= 1.0):
+        raise ValueError(f"min_lr_ratio must be in [0, 1], got {min_lr_ratio}")
+    if grad_clip < 0.0:
+        raise ValueError(f"grad_clip must be >= 0, got {grad_clip}")
+    if starter_chat_items < 0:
+        raise ValueError(f"starter_chat_items must be >= 0, got {starter_chat_items}")
     if prose_fraction > 0.0 and corpus_path is None:
         raise ValueError("--corpus is required when --prose-fraction > 0")
-    if sft_jsonl is None and synthetic_facts + synthetic_abstentions == 0:
+    if (
+        sft_jsonl is None
+        and synthetic_facts + synthetic_abstentions + starter_chat_items == 0
+    ):
         raise ValueError("Provide --sft-jsonl or positive synthetic SFT counts")
 
     model, bpe, cfg, eff_variant, base_step, device, device_name = (
@@ -216,6 +262,11 @@ def run_orbit_memory_sft(
         )
         examples.extend(synth_examples)
 
+    if starter_chat_items > 0:
+        examples.extend(
+            build_starter_chat_sft_examples(seed=seed + 17, count=starter_chat_items)
+        )
+
     custom_records: list[dict[str, str]] = []
     if sft_jsonl is not None:
         custom_records = load_sft_records(sft_jsonl)
@@ -240,6 +291,9 @@ def run_orbit_memory_sft(
         corpus_snippets=corpus_snippets,
         store_dir=None,
     )
+    hard_neg_by_rel: dict[str, list[list[int]]] = defaultdict(list)
+    for fact_idx, fact in enumerate(bank_facts):
+        hard_neg_by_rel[fact.relation].append(mem_index.padded_token_ids[fact_idx])
     sft_pool = _prepare_encoded_sft_pool(
         examples=examples, tokenizer=bpe, seq_len=train_seq_len
     )
@@ -269,6 +323,9 @@ def run_orbit_memory_sft(
     scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
     opt = torch.optim.AdamW(model.parameters(), lr=learning_rate)
     autocast_ctx = _autocast_ctx(bf16=use_bf16, fp16=use_fp16, device=device)
+    eff_warmup = (
+        min(100, max(1, steps // 10)) if warmup_steps is None else int(warmup_steps)
+    )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     history: list[dict[str, Any]] = []
@@ -276,12 +333,23 @@ def run_orbit_memory_sft(
     model.train()
 
     for step in range(1, steps + 1):
+        step_lr = _compute_sft_lr(
+            step=step,
+            total_steps=steps,
+            base_lr=learning_rate,
+            warmup_steps=eff_warmup,
+            min_lr_ratio=min_lr_ratio,
+        )
+        for pg in opt.param_groups:
+            pg["lr"] = step_lr
+
         xs_list: list[list[int]] = []
         ys_list: list[list[int]] = []
         queries: list[str] = []
-        for _ in range(batch_size):
+        override_mem: dict[int, list[int]] = {}
+        for batch_i in range(batch_size):
             if corpus_tokens is not None and rng.random() < prose_fraction:
-                px, py, pq_t = _sample_mixed_batch(
+                px, py, _ = _sample_mixed_batch(
                     corpus_tokens=corpus_tokens,
                     seen_facts=[],
                     tokenizer=bpe,
@@ -297,12 +365,22 @@ def run_orbit_memory_sft(
                 prefix_ids = xs_list[-1][: min(64, len(xs_list[-1]))]
                 queries.append(bpe.decode(prefix_ids) or "context")
             else:
-                sx, sy, sq = rng.choice(sft_pool)
-                xs_list.append(sx)
-                ys_list.append(sy)
-                queries.append(sq)
+                item = rng.choice(sft_pool)
+                xs_list.append(item["xs"])
+                ys_list.append(item["ys"])
+                queries.append(item["query"])
+                if (
+                    item["source"] == "synthetic_sft_abstention"
+                    and item["relation"] in hard_neg_by_rel
+                    and rng.random() < hard_neg_fraction
+                ):
+                    override_mem[batch_i] = rng.choice(
+                        hard_neg_by_rel[item["relation"]]
+                    )
 
         mem_ids = mem_index.lookup_token_ids(queries)
+        for batch_i, hn_ids in override_mem.items():
+            mem_ids[batch_i] = hn_ids
         xs_t = torch.tensor(xs_list, dtype=torch.long, device=device)
         ys_t = torch.tensor(ys_list, dtype=torch.long, device=device)
         mem_t = torch.tensor(mem_ids, dtype=torch.long, device=device)
@@ -324,15 +402,21 @@ def run_orbit_memory_sft(
         opt.zero_grad()
         if use_fp16:
             scaler.scale(loss).backward()
+            if grad_clip > 0.0:
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             scaler.step(opt)
             scaler.update()
         else:
             loss.backward()
+            if grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             opt.step()
 
         if step == 1 or (log_every > 0 and step % log_every == 0) or step == steps:
             row = {
                 "step": step,
+                "lr": round(step_lr, 8),
                 "sft_ce": round(float(ce_loss.item()), 4),
                 "mean_loops": round(float(stats["mean_loops"].item()), 4),
                 "mem_gate": round(float(stats["mean_mem_gate"].item()), 4),
@@ -380,11 +464,16 @@ def run_orbit_memory_sft(
         "steps": steps,
         "batch_size": batch_size,
         "learning_rate": learning_rate,
+        "min_lr_ratio": min_lr_ratio,
+        "warmup_steps": eff_warmup,
+        "grad_clip": grad_clip,
         "lambda_loop": lambda_loop,
         "lambda_mem": lambda_mem,
         "prose_fraction": prose_fraction,
+        "hard_neg_fraction": hard_neg_fraction,
         "synthetic_facts": synthetic_facts,
         "synthetic_abstentions": synthetic_abstentions,
+        "starter_chat_items": starter_chat_items,
         "custom_jsonl_records": len(custom_records),
         "abstention_answer": abstention_answer,
         "seed": seed,
@@ -454,11 +543,16 @@ def main() -> None:
     parser.add_argument("--seq-len", type=int, default=None)
     parser.add_argument("--mem-len", type=int, default=24)
     parser.add_argument("--learning-rate", type=float, default=5e-5)
+    parser.add_argument("--min-lr-ratio", type=float, default=0.1)
+    parser.add_argument("--warmup-steps", type=int, default=None)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--lambda-loop", type=float, default=0.003)
     parser.add_argument("--lambda-mem", type=float, default=0.0008)
     parser.add_argument("--prose-fraction", type=float, default=0.0)
+    parser.add_argument("--hard-neg-fraction", type=float, default=0.5)
     parser.add_argument("--synthetic-facts", type=int, default=400)
     parser.add_argument("--synthetic-abstentions", type=int, default=200)
+    parser.add_argument("--starter-chat-items", type=int, default=0)
     parser.add_argument("--abstention-answer", default="Unknown")
     parser.add_argument("--seed", type=int, default=20260401)
     parser.add_argument("--d-model", type=int, default=None)
@@ -491,11 +585,16 @@ def main() -> None:
         seq_len=args.seq_len,
         mem_len=args.mem_len,
         learning_rate=args.learning_rate,
+        min_lr_ratio=args.min_lr_ratio,
+        warmup_steps=args.warmup_steps,
+        grad_clip=args.grad_clip,
         lambda_loop=args.lambda_loop,
         lambda_mem=args.lambda_mem,
         prose_fraction=args.prose_fraction,
+        hard_neg_fraction=args.hard_neg_fraction,
         synthetic_facts=args.synthetic_facts,
         synthetic_abstentions=args.synthetic_abstentions,
+        starter_chat_items=args.starter_chat_items,
         abstention_answer=args.abstention_answer,
         seed=args.seed,
         d_model=args.d_model,
