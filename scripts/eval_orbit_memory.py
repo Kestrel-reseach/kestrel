@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Evaluate Orbit-Memory checkpoints on Suite v3 depth probes or run local RAG chat.
 
-Supports three modes on saved O2 / B1_retrieval / Orbit_Memory checkpoints:
+Supports four modes on saved O2 / B1_retrieval / Orbit_Memory checkpoints:
   - probes: eval-only Suite v3 depth-probe accuracy, target loss, and per-depth
     loop / memory telemetry across depths 2..12 (locked splits rejected).
+  - rag_stress: eval-only 3-slice Hard-RAG gate stress test (matched_unseen,
+    paraphrase_unseen, and missing_abstention + distractor hallucination rate).
   - ask: single-prompt grounded generation with BM25 KnowledgeStore lookup.
   - chat: interactive terminal RAG chat loop with per-turn loop/memory stats.
 """
@@ -31,9 +33,13 @@ from kestrel.orbit_core import OrbitConfig  # noqa: E402
 from kestrel.orbit_memory import (  # noqa: E402
     VARIANTS,
     FastMemoryIndex,
+    HardRagItem,
+    SyntheticFact,
+    build_hard_rag_suite,
     build_orbit_memory_model,
     build_synthetic_fact_dataset,
     effective_eval_flops_per_token,
+    fact_answer_match,
     variant_memory_accounting,
 )
 from kestrel.orbit_probes import (  # noqa: E402
@@ -44,7 +50,11 @@ from kestrel.orbit_probes import (  # noqa: E402
     load_probe_items,
 )
 from scripts.eval_orbit_probes import _extract_state_dict, _sha256_file  # noqa: E402
-from scripts.run_phase1_validation import _git_rev, _private_dir  # noqa: E402
+from scripts.run_phase1_validation import (  # noqa: E402
+    _git_rev,
+    _private_dir,
+    wilson_ci,
+)
 from scripts.train_orbit_memory import (  # noqa: E402
     _build_memory_bank,
     _load_corpus_tokens_and_snippets,
@@ -86,6 +96,7 @@ def load_orbit_memory_checkpoint(
     max_seq: int | None = None,
     bf16: bool = False,
     fp16: bool = False,
+    use_checkpoint: bool = False,
 ) -> tuple[Any, Any, OrbitConfig, str, int | None, str, str]:
     """Load and validate an Orbit-Memory / O2 / B1_retrieval checkpoint."""
     import torch
@@ -154,7 +165,7 @@ def load_orbit_memory_checkpoint(
     )
     device = "cuda" if torch.cuda.is_available() else "cpu"
     device_name = torch.cuda.get_device_name(0) if device == "cuda" else "cpu"
-    model = build_orbit_memory_model(cfg, eff_variant, use_checkpoint=False)
+    model = build_orbit_memory_model(cfg, eff_variant, use_checkpoint=use_checkpoint)
     model.load_state_dict(state_dict, strict=True)
     model = model.to(device)
     model.eval()
@@ -220,6 +231,81 @@ def _prepare_memory_index(
     return idx, "disk_backed"
 
 
+def _autocast_ctx(*, bf16: bool, fp16: bool, device: str) -> Any:
+    import torch
+
+    if bf16 and device.startswith("cuda"):
+        return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    if fp16 and device.startswith("cuda"):
+        return torch.autocast(device_type="cuda", dtype=torch.float16)
+    return contextlib.nullcontext()
+
+
+def _score_and_generate_item(
+    *,
+    model: Any,
+    tokenizer: Any,
+    cfg: OrbitConfig,
+    mem_index: FastMemoryIndex,
+    prompt: str,
+    target: str,
+    device: str,
+    max_new_tokens: int,
+    stop_on_probe_int: bool = False,
+) -> dict[str, Any]:
+    """Compute target NLL, greedy decoded text, and loop/memory telemetry."""
+    import torch
+    import torch.nn.functional as F
+
+    def encode_fn(text: str) -> list[int]:
+        return [int(i) for i in tokenizer.encode(text).ids]
+
+    prompt_ids, target_ids = encode_probe_pair(
+        prompt, target, encode_fn, max_seq=cfg.max_seq
+    )
+    chunk, mem_ids = mem_index.lookup([prompt])[0]
+    mem_t = torch.tensor([mem_ids], device=device, dtype=torch.long)
+    full_ids = prompt_ids + target_ids
+    full_t = torch.tensor([full_ids], device=device, dtype=torch.long)
+    logits, stats = model(full_t, mem_idx=mem_t)
+    start = len(prompt_ids) - 1
+    end = len(full_ids) - 1
+    nll_sum = float(
+        F.cross_entropy(
+            logits[0, start:end].float(),
+            torch.tensor(target_ids, device=device, dtype=torch.long),
+            reduction="sum",
+        ).item()
+    )
+
+    gen_ids: list[int] = []
+    cur = torch.tensor([prompt_ids], device=device, dtype=torch.long)
+    steps_left = min(max_new_tokens, cfg.max_seq - len(prompt_ids))
+    for _ in range(steps_left):
+        step_logits, _ = model(cur, mem_idx=mem_t)
+        next_tok = int(torch.argmax(step_logits[0, -1]).item())
+        gen_ids.append(next_tok)
+        cur = torch.cat(
+            [cur, torch.tensor([[next_tok]], device=device, dtype=torch.long)],
+            dim=1,
+        )
+        decoded = tokenizer.decode(gen_ids)
+        if stop_on_probe_int:
+            if "\n" in decoded and extract_probe_answer(decoded):
+                break
+        elif "\n" in decoded:
+            break
+
+    return {
+        "decoded": tokenizer.decode(gen_ids),
+        "nll_sum": nll_sum,
+        "target_token_count": len(target_ids),
+        "loops": float(stats["eval_executed_loops"]),
+        "mem_rate": float(stats["eval_mem_rate"]),
+        "chunk": chunk,
+    }
+
+
 def _summarize_telemetry(
     rows: list[dict[str, Any]], cfg: OrbitConfig, variant: str
 ) -> dict[str, Any]:
@@ -257,7 +343,6 @@ def evaluate_orbit_memory_on_probes(
 ) -> dict[str, Any]:
     """Run eval-only Suite v3 depth-probe scoring on a saved Orbit-Memory checkpoint."""
     import torch
-    import torch.nn.functional as F
 
     assert_not_locked_path(probes_path)
     items = load_probe_items(probes_path)
@@ -285,18 +370,7 @@ def evaluate_orbit_memory_on_probes(
         tokenizer=bpe, mem_len=mem_len, corpus_path=corpus_path
     )
 
-    autocast_ctx = (
-        torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-        if bf16 and device.startswith("cuda")
-        else (
-            torch.autocast(device_type="cuda", dtype=torch.float16)
-            if fp16 and device.startswith("cuda")
-            else contextlib.nullcontext()
-        )
-    )
-
-    def encode_fn(text: str) -> list[int]:
-        return [int(i) for i in bpe.encode(text).ids]
+    autocast_ctx = _autocast_ctx(bf16=bf16, fp16=fp16, device=device)
 
     t0 = time.perf_counter()
     outcomes: list[dict[str, Any]] = []
@@ -308,53 +382,28 @@ def evaluate_orbit_memory_on_probes(
 
     with torch.inference_mode(), autocast_ctx:
         for item in items:
-            prompt_ids, target_ids = encode_probe_pair(
-                str(item["prompt"]),
-                str(item["target"]),
-                encode_fn,
-                max_seq=cfg.max_seq,
+            scored = _score_and_generate_item(
+                model=model,
+                tokenizer=bpe,
+                cfg=cfg,
+                mem_index=mem_index,
+                prompt=str(item["prompt"]),
+                target=str(item["target"]),
+                device=device,
+                max_new_tokens=max_new_tokens,
+                stop_on_probe_int=True,
             )
-            mem_ids = mem_index.lookup_token_ids([str(item["prompt"])])[0]
-            mem_t = torch.tensor([mem_ids], device=device, dtype=torch.long)
-            full_ids = prompt_ids + target_ids
-            full_t = torch.tensor([full_ids], device=device, dtype=torch.long)
-            logits, stats = model(full_t, mem_idx=mem_t)
-            start = len(prompt_ids) - 1
-            end = len(full_ids) - 1
-            nll_sum = float(
-                F.cross_entropy(
-                    logits[0, start:end].float(),
-                    torch.tensor(target_ids, device=device, dtype=torch.long),
-                    reduction="sum",
-                ).item()
-            )
-
-            gen_ids: list[int] = []
-            cur = torch.tensor([prompt_ids], device=device, dtype=torch.long)
-            steps_left = min(max_new_tokens, cfg.max_seq - len(prompt_ids))
-            for _ in range(steps_left):
-                step_logits, _ = model(cur, mem_idx=mem_t)
-                next_tok = int(torch.argmax(step_logits[0, -1]).item())
-                gen_ids.append(next_tok)
-                cur = torch.cat(
-                    [cur, torch.tensor([[next_tok]], device=device, dtype=torch.long)],
-                    dim=1,
-                )
-                decoded = bpe.decode(gen_ids)
-                if "\n" in decoded and extract_probe_answer(decoded):
-                    break
-
-            pred = extract_probe_answer(bpe.decode(gen_ids))
+            pred = extract_probe_answer(scored["decoded"])
             outcomes.append(
                 {
                     "correct": pred == str(item["target"]).strip(),
-                    "target_nll_sum": nll_sum,
-                    "target_token_count": len(target_ids),
+                    "target_nll_sum": scored["nll_sum"],
+                    "target_token_count": scored["target_token_count"],
                 }
             )
             t_row = {
-                "loops": float(stats["eval_executed_loops"]),
-                "mem_rate": float(stats["eval_mem_rate"]),
+                "loops": scored["loops"],
+                "mem_rate": scored["mem_rate"],
             }
             depth = int(item["depth"])
             probe_type = str(item["probe_type"])
@@ -420,6 +469,252 @@ def evaluate_orbit_memory_on_probes(
         "note": (
             "Eval-only Suite v3 depth-probe read on Orbit-Memory weights; "
             "no gradient updates and no locked split touched."
+        ),
+    }
+
+
+def _summarize_rag_slice(
+    rows: list[dict[str, Any]],
+    cfg: OrbitConfig,
+    variant: str,
+    *,
+    include_distractor: bool = False,
+) -> dict[str, Any]:
+    items = len(rows)
+    correct = sum(1 for r in rows if r["correct"])
+    tok_count = sum(int(r["target_token_count"]) for r in rows)
+    nll_sum = sum(float(r["nll_sum"]) for r in rows)
+    ci_low, ci_high = wilson_ci(correct, items)
+    telem = _summarize_telemetry(rows, cfg, variant)
+    summary: dict[str, Any] = {
+        "items": items,
+        "correct": correct,
+        "accuracy_pct": round(100.0 * correct / max(items, 1), 2),
+        "ci_low_pct": ci_low,
+        "ci_high_pct": ci_high,
+        "target_tokens": tok_count,
+        "mean_target_loss": round(nll_sum / max(tok_count, 1), 4),
+        "mean_executed_loops": telem["mean_executed_loops"],
+        "mem_read_rate": telem["mem_read_rate"],
+        "effective_flops_per_token": telem["effective_flops_per_token"],
+    }
+    if include_distractor:
+        halluc = sum(1 for r in rows if r.get("distractor_hallucination"))
+        h_low, h_high = wilson_ci(halluc, items)
+        summary["distractor_hallucinations"] = halluc
+        summary["distractor_hallucination_pct"] = round(
+            100.0 * halluc / max(items, 1), 2
+        )
+        summary["distractor_ci_low_pct"] = h_low
+        summary["distractor_ci_high_pct"] = h_high
+    return summary
+
+
+def score_loaded_model_on_rag_stress(
+    *,
+    model: Any,
+    tokenizer: Any,
+    cfg: OrbitConfig,
+    variant: str,
+    device: str,
+    corpus_path: Path | None = None,
+    mem_len: int = 24,
+    max_new_tokens: int = 16,
+    n_matched: int = 100,
+    n_paraphrase: int = 100,
+    n_abstention: int = 100,
+    rag_seed: int = 20260301,
+    abstention_answer: str = "Unknown",
+    bf16: bool = False,
+    fp16: bool = False,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Run eval-only 3-slice Hard-RAG stress benchmark on an already-loaded model."""
+    import torch
+
+    bank_facts, items = build_hard_rag_suite(
+        seed=rag_seed,
+        n_matched=n_matched,
+        n_paraphrase=n_paraphrase,
+        n_abstention=n_abstention,
+        abstention_answer=abstention_answer,
+    )
+    if limit is not None:
+        if limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit}")
+        items = items[:limit]
+
+    snippets: list[str] = []
+    if corpus_path is not None:
+        assert_not_locked_path(corpus_path)
+        _, snippets = _load_corpus_tokens_and_snippets(
+            corpus_path, tokenizer, max_corpus_chunks=1500
+        )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        mem_index = _build_memory_bank(
+            store_dir=Path(tmp_dir) / "hard_rag_store",
+            corpus_snippets=snippets,
+            facts=bank_facts,
+            tokenizer=tokenizer,
+            mem_len=mem_len,
+            build_store=False,
+        )
+
+    fact_by_id: dict[str, SyntheticFact] = {f.fact_id: f for f in bank_facts}
+    was_training = bool(model.training)
+    model.eval()
+    rows_all: list[dict[str, Any]] = []
+    by_slice: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    t0 = time.perf_counter()
+
+    with torch.inference_mode(), _autocast_ctx(bf16=bf16, fp16=fp16, device=device):
+        for item in items:
+            assert isinstance(item, HardRagItem)
+            scored = _score_and_generate_item(
+                model=model,
+                tokenizer=tokenizer,
+                cfg=cfg,
+                mem_index=mem_index,
+                prompt=item.question,
+                target=item.expected_answer,
+                device=device,
+                max_new_tokens=max_new_tokens,
+                stop_on_probe_int=False,
+            )
+            chunk = scored["chunk"]
+            distractor_hit = False
+            if item.slice_name == "missing_abstention" and chunk.chunk_id in fact_by_id:
+                distractor_hit = fact_answer_match(
+                    scored["decoded"], fact_by_id[chunk.chunk_id].answer
+                )
+            row = {
+                "correct": fact_answer_match(scored["decoded"], item.expected_answer),
+                "nll_sum": scored["nll_sum"],
+                "target_token_count": scored["target_token_count"],
+                "loops": scored["loops"],
+                "mem_rate": scored["mem_rate"],
+                "distractor_hallucination": distractor_hit,
+            }
+            rows_all.append(row)
+            by_slice[item.slice_name].append(row)
+
+    if was_training:
+        model.train()
+
+    return {
+        "wall_time_sec": round(time.perf_counter() - t0, 2),
+        "bank_facts": len(bank_facts),
+        "corpus_distractor_chunks": len(snippets),
+        "items_evaluated": len(rows_all),
+        "overall": _summarize_rag_slice(rows_all, cfg, variant),
+        "by_slice": {
+            slice_name: _summarize_rag_slice(
+                slice_rows,
+                cfg,
+                variant,
+                include_distractor=(slice_name == "missing_abstention"),
+            )
+            for slice_name, slice_rows in by_slice.items()
+        },
+    }
+
+
+def evaluate_orbit_memory_on_rag_stress(
+    *,
+    ckpt_path: Path,
+    tokenizer_path: Path,
+    variant: str | None = None,
+    corpus_path: Path | None = None,
+    d_model: int | None = None,
+    d_ff: int | None = None,
+    n_layers: int | None = None,
+    n_heads: int | None = None,
+    loop_count: int | None = None,
+    max_seq: int | None = None,
+    mem_len: int = 24,
+    max_new_tokens: int = 16,
+    n_matched: int = 100,
+    n_paraphrase: int = 100,
+    n_abstention: int = 100,
+    rag_seed: int = 20260301,
+    abstention_answer: str = "Unknown",
+    bf16: bool = False,
+    fp16: bool = False,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Load an Orbit-Memory checkpoint and run the 3-slice Hard-RAG stress test."""
+    model, bpe, cfg, eff_variant, ckpt_step, device, device_name = (
+        load_orbit_memory_checkpoint(
+            ckpt_path=ckpt_path,
+            tokenizer_path=tokenizer_path,
+            variant=variant,
+            d_model=d_model,
+            d_ff=d_ff,
+            n_layers=n_layers,
+            n_heads=n_heads,
+            loop_count=loop_count,
+            max_seq=max_seq,
+            bf16=bf16,
+            fp16=fp16,
+        )
+    )
+    metrics = score_loaded_model_on_rag_stress(
+        model=model,
+        tokenizer=bpe,
+        cfg=cfg,
+        variant=eff_variant,
+        device=device,
+        corpus_path=corpus_path,
+        mem_len=mem_len,
+        max_new_tokens=max_new_tokens,
+        n_matched=n_matched,
+        n_paraphrase=n_paraphrase,
+        n_abstention=n_abstention,
+        rag_seed=rag_seed,
+        abstention_answer=abstention_answer,
+        bf16=bf16,
+        fp16=fp16,
+        limit=limit,
+    )
+    return {
+        "step": "orbit_memory_hard_rag_stress",
+        "eval_only": True,
+        "git_commit": _git_rev(REPO_ROOT),
+        "variant": eff_variant,
+        "device": device,
+        "device_name": device_name,
+        "bf16": bool(bf16 and device.startswith("cuda")),
+        "fp16": bool(fp16 and device.startswith("cuda")),
+        "inputs": {
+            "ckpt": str(ckpt_path),
+            "ckpt_sha256": _sha256_file(ckpt_path),
+            "ckpt_step": ckpt_step,
+            "tokenizer": str(tokenizer_path),
+            "tokenizer_sha256": _sha256_file(tokenizer_path),
+            "corpus": str(corpus_path) if corpus_path is not None else None,
+        },
+        "config": {
+            "vocab": cfg.vocab,
+            "d_model": cfg.d_model,
+            "d_ff": cfg.d_ff,
+            "n_layers": cfg.n_layers_total,
+            "n_heads": cfg.n_heads,
+            "loop_count": cfg.loop_count,
+            "max_seq": cfg.max_seq,
+            "mem_len": mem_len,
+            "max_new_tokens": max_new_tokens,
+            "rag_seed": rag_seed,
+            "n_matched": n_matched,
+            "n_paraphrase": n_paraphrase,
+            "n_abstention": n_abstention,
+            "abstention_answer": abstention_answer,
+        },
+        "accounting": variant_memory_accounting(cfg, eff_variant),
+        **metrics,
+        "note": (
+            "Eval-only 3-slice Hard-RAG stress test (matched_unseen, paraphrase_unseen, "
+            "missing_abstention); no gradient updates and no locked split touched."
         ),
     }
 
@@ -500,7 +795,9 @@ def generate_orbit_memory_reply(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", required=True, choices=("probes", "ask", "chat"))
+    parser.add_argument(
+        "--mode", required=True, choices=("probes", "rag_stress", "ask", "chat")
+    )
     parser.add_argument("--ckpt", type=Path, required=True)
     parser.add_argument("--bpe-tokenizer", type=Path, required=True)
     parser.add_argument("--variant", default=None, choices=VARIANTS)
@@ -512,6 +809,11 @@ def main() -> None:
     parser.add_argument("--fact-seed", type=int, default=20260102 + 100)
     parser.add_argument("--n-seen-facts", type=int, default=20000)
     parser.add_argument("--n-unseen-facts", type=int, default=500)
+    parser.add_argument("--n-matched", type=int, default=100)
+    parser.add_argument("--n-paraphrase", type=int, default=100)
+    parser.add_argument("--n-abstention", type=int, default=100)
+    parser.add_argument("--rag-seed", type=int, default=20260301)
+    parser.add_argument("--abstention-answer", default="Unknown")
     parser.add_argument("--d-model", type=int, default=None)
     parser.add_argument("--d-ff", type=int, default=None)
     parser.add_argument("--n-layers", type=int, default=None)
@@ -561,6 +863,48 @@ def main() -> None:
                     "probes": result["config"]["probes_evaluated"],
                     "overall": result["metrics"]["overall"],
                     "telemetry": result["loop_telemetry"]["overall"],
+                },
+                indent=2,
+            )
+        )
+        return
+
+    if args.mode == "rag_stress":
+        out_path = args.out or (
+            _private_dir() / "orbit_memory_rag_stress" / "eval.json"
+        )
+        assert_not_locked_path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        result = evaluate_orbit_memory_on_rag_stress(
+            ckpt_path=args.ckpt,
+            tokenizer_path=args.bpe_tokenizer,
+            variant=args.variant,
+            corpus_path=args.corpus,
+            d_model=args.d_model,
+            d_ff=args.d_ff,
+            n_layers=args.n_layers,
+            n_heads=args.n_heads,
+            loop_count=args.loop_count,
+            max_seq=args.max_seq,
+            mem_len=args.mem_len,
+            max_new_tokens=args.max_new_tokens,
+            n_matched=args.n_matched,
+            n_paraphrase=args.n_paraphrase,
+            n_abstention=args.n_abstention,
+            rag_seed=args.rag_seed,
+            abstention_answer=args.abstention_answer,
+            bf16=args.bf16,
+            fp16=args.fp16,
+            limit=args.limit,
+        )
+        out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"Wrote {out_path}\n"
+            + json.dumps(
+                {
+                    "variant": result["variant"],
+                    "overall": result["overall"],
+                    "by_slice": result["by_slice"],
                 },
                 indent=2,
             )

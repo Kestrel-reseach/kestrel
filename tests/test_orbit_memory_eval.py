@@ -8,7 +8,14 @@ from pathlib import Path
 import pytest
 
 from kestrel.orbit_core import OrbitConfig
-from kestrel.orbit_memory import build_orbit_memory_model
+from kestrel.orbit_memory import (
+    build_hard_rag_suite,
+    build_orbit_memory_model,
+    build_synthetic_fact_dataset,
+    build_synthetic_sft_examples,
+    encode_sft_pair,
+    load_sft_records,
+)
 
 
 def _make_tiny_word_tokenizer(tmp_path: Path) -> tuple[Path, int]:
@@ -237,3 +244,220 @@ def test_generate_orbit_memory_reply_uses_bm25_and_returns_stats(
     assert reply["executed_loops"] >= 1.0
     assert 0.0 <= reply["mem_read_rate"] <= 1.0
     assert reply["generated_tokens"] <= 4
+
+
+def test_hard_rag_and_sft_builders_are_disjoint_and_deterministic() -> None:
+    seen, unseen = build_synthetic_fact_dataset(seed=20260102, n_seen=50, n_unseen=20)
+    train_entities = {f.entity for f in seen + unseen}
+
+    bank_a, items_a = build_hard_rag_suite(
+        seed=20260301, n_matched=6, n_paraphrase=6, n_abstention=6
+    )
+    bank_b, items_b = build_hard_rag_suite(
+        seed=20260301, n_matched=6, n_paraphrase=6, n_abstention=6
+    )
+    assert bank_a == bank_b
+    assert items_a == items_b
+
+    bank_entities = {f.entity for f in bank_a}
+    absent_entities = {
+        i.entity for i in items_a if i.slice_name == "missing_abstention"
+    }
+    assert len(bank_entities) == 12
+    assert len(absent_entities) == 6
+    assert bank_entities.isdisjoint(absent_entities)
+    assert bank_entities.isdisjoint(train_entities)
+    assert absent_entities.isdisjoint(train_entities)
+
+    sft_bank, sft_examples = build_synthetic_sft_examples(
+        seed=20260401, n_facts=8, n_abstention=4
+    )
+    sft_entities = {f.entity for f in sft_bank}
+    assert sft_entities.isdisjoint(bank_entities)
+    assert sft_entities.isdisjoint(absent_entities)
+    assert len(sft_examples) == 12
+
+    with pytest.raises(ValueError, match="at least one item"):
+        build_hard_rag_suite(n_matched=0, n_paraphrase=0, n_abstention=0)
+
+
+def test_encode_sft_pair_masks_prompt_and_padding() -> None:
+    vocab = {
+        "<unk>": 0,
+        "Where": 1,
+        "is": 2,
+        "Kestrel": 3,
+        "Aurelia": 4,
+        "Unknown": 5,
+    }
+
+    def enc(text: str) -> list[int]:
+        return [vocab.get(tok, 0) for tok in text.split()]
+
+    xs, ys = encode_sft_pair("Where is Kestrel", "Aurelia", enc, max_seq=8)
+    assert len(xs) == 8 and len(ys) == 8
+    # Prompt has 3 tokens ("Where is Kestrel"); first 2 positions masked,
+    # index 2 predicts "Aurelia" (4), remaining padding is masked.
+    assert xs[:4] == [1, 2, 3, 0]
+    assert ys[:3] == [-100, -100, 4]
+    assert ys[3:] == [-100] * 5
+
+    # With a newline stop token (like BPE), target includes response + stop token.
+    def enc_with_nl(text: str) -> list[int]:
+        if text == "\n":
+            return [6]
+        return enc(text)
+
+    xs_nl, ys_nl = encode_sft_pair(
+        "Where is Kestrel", "Aurelia", enc_with_nl, max_seq=8
+    )
+    assert xs_nl[:5] == [1, 2, 3, 4, 0]
+    assert ys_nl[:4] == [-100, -100, 4, 6]
+    assert ys_nl[4:] == [-100] * 4
+
+    with pytest.raises(ValueError, match="non-empty"):
+        encode_sft_pair("   ", "Aurelia", enc, max_seq=8)
+    with pytest.raises(ValueError, match="max_seq"):
+        encode_sft_pair("Where is Kestrel", "Aurelia", enc, max_seq=3)
+
+
+def test_load_sft_records_validates_formats_and_locked_path(tmp_path: Path) -> None:
+    jsonl = tmp_path / "sft.jsonl"
+    rows = [
+        {
+            "prompt": "Where is Kestrel?",
+            "response": "Aurelia",
+            "context": "Registry fact: Kestrel is in Aurelia.",
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "Who leads Veldoria?"},
+                {"role": "assistant", "content": "Unknown"},
+            ]
+        },
+    ]
+    jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    loaded = load_sft_records(jsonl)
+    assert len(loaded) == 2
+    assert loaded[0]["context"] == "Registry fact: Kestrel is in Aurelia."
+    assert loaded[1]["prompt"].endswith("Assistant:")
+    assert loaded[1]["response"] == "Unknown"
+
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text(json.dumps({"prompt": "hi"}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="messages"):
+        load_sft_records(bad)
+
+    with pytest.raises(ValueError, match="locked"):
+        load_sft_records(tmp_path / "locked" / "sft.jsonl")
+
+
+def test_rag_stress_eval_and_sft_pipeline_end_to_end(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from scripts.eval_orbit_memory import evaluate_orbit_memory_on_rag_stress
+    from scripts.sft_orbit_memory import run_orbit_memory_sft
+
+    tok_path, vocab_size = _make_tiny_word_tokenizer(tmp_path)
+    cfg = OrbitConfig(
+        vocab=vocab_size,
+        d_model=16,
+        n_layers_total=4,
+        n_heads=2,
+        d_ff=32,
+        max_seq=32,
+        loop_count=2,
+    )
+    model = build_orbit_memory_model(cfg, "Orbit_Memory")
+    ckpt_path = tmp_path / "ckpt_base.pt"
+    base_sd = {k: v.clone() for k, v in model.state_dict().items()}
+    torch.save(
+        {
+            "step": 10,
+            "model": base_sd,
+            "config": {
+                "variant": "Orbit_Memory",
+                "vocab": vocab_size,
+                "d_model": 16,
+                "d_ff": 32,
+                "n_layers": 4,
+                "loop_count": 2,
+                "seq_len": 32,
+            },
+        },
+        ckpt_path,
+    )
+
+    rag_res = evaluate_orbit_memory_on_rag_stress(
+        ckpt_path=ckpt_path,
+        tokenizer_path=tok_path,
+        n_matched=3,
+        n_paraphrase=3,
+        n_abstention=3,
+        max_new_tokens=3,
+    )
+    assert rag_res["eval_only"] is True
+    assert rag_res["items_evaluated"] == 9
+    assert set(rag_res["by_slice"].keys()) == {
+        "matched_unseen",
+        "paraphrase_unseen",
+        "missing_abstention",
+    }
+    absent_slice = rag_res["by_slice"]["missing_abstention"]
+    assert "distractor_hallucination_pct" in absent_slice
+    assert 0.0 <= absent_slice["ci_low_pct"] <= absent_slice["ci_high_pct"] <= 100.0
+
+    sft_jsonl = tmp_path / "custom_sft.jsonl"
+    sft_jsonl.write_text(
+        json.dumps(
+            {
+                "prompt": "Where is Kestrel",
+                "response": "Aurelia",
+                "context": "Registry fact: Aurelia",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    corpus_path = tmp_path / "prose.txt"
+    corpus_path.write_text(
+        " ".join(["Where is Kestrel Aurelia 42"] * 40), encoding="utf-8"
+    )
+
+    sft_out = tmp_path / "sft_out"
+    summary = run_orbit_memory_sft(
+        ckpt_path=ckpt_path,
+        bpe_tokenizer=tok_path,
+        out_dir=sft_out,
+        sft_jsonl=sft_jsonl,
+        corpus_path=corpus_path,
+        steps=4,
+        batch_size=2,
+        seq_len=24,
+        mem_len=8,
+        prose_fraction=0.25,
+        synthetic_facts=3,
+        synthetic_abstentions=3,
+        eval_rag_stress=True,
+        n_matched_eval=2,
+        n_paraphrase_eval=2,
+        n_abstention_eval=2,
+        log_every=2,
+    )
+    assert (sft_out / "ckpt_sft.pt").is_file()
+    assert (sft_out / "sft_summary.json").is_file()
+    assert summary["rag_stress_before"]["items_evaluated"] == 6
+    assert summary["rag_stress_after"]["items_evaluated"] == 6
+    assert len(summary["history"]) >= 2
+    assert summary["config"]["train_seq_len"] == 24
+
+    # Base checkpoint remains untouched.
+    reloaded_base = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    assert reloaded_base["step"] == 10
+
+    with pytest.raises(ValueError, match="locked"):
+        run_orbit_memory_sft(
+            ckpt_path=ckpt_path,
+            bpe_tokenizer=tok_path,
+            out_dir=tmp_path / "locked" / "sft",
+            steps=1,
+        )

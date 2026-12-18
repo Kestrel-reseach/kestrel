@@ -17,17 +17,19 @@ Strict rules enforced:
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import random
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from kestrel.knowledge_store import Chunk, HashVectorizer, KnowledgeStore
 from kestrel.orbit_core import OrbitConfig, b1_plain_layers, block_params
-from kestrel.orbit_probes import assert_not_locked_path
+from kestrel.orbit_probes import assert_not_locked_path, encode_probe_pair
 
 VARIANTS = ("O2", "B1_retrieval", "Orbit_Memory")
 
@@ -144,6 +146,44 @@ class SyntheticFact:
     answer: str
 
 
+def _make_synthetic_fact(
+    *,
+    fact_id: str,
+    split: str,
+    entity: str,
+    rel_idx: int,
+    rng: random.Random,
+) -> SyntheticFact:
+    """Create one synthetic entity fact across the three canonical relations."""
+    if rel_idx == 0:
+        city = rng.choice(_CITIES)
+        fact_text = f"Registry fact: {entity} is headquartered in {city}."
+        question = f"Question: Where is {entity} headquartered? Answer:"
+        answer = city
+        relation = "headquarters"
+    elif rel_idx == 1:
+        person = f"{rng.choice(_FIRST_NAMES)} {rng.choice(_LAST_NAMES)}"
+        fact_text = f"Registry fact: The lead director of {entity} is {person}."
+        question = f"Question: Who is the lead director of {entity}? Answer:"
+        answer = person
+        relation = "director"
+    else:
+        code = str(rng.randint(1000, 9999))
+        fact_text = f"Registry fact: The archive code for {entity} is {code}."
+        question = f"Question: What is the archive code for {entity}? Answer:"
+        answer = code
+        relation = "archive_code"
+    return SyntheticFact(
+        fact_id=fact_id,
+        split=split,
+        relation=relation,
+        entity=entity,
+        fact_text=fact_text,
+        question=question,
+        answer=answer,
+    )
+
+
 def build_synthetic_fact_dataset(
     *,
     seed: int = 20260201,
@@ -173,34 +213,13 @@ def build_synthetic_fact_dataset(
             continue
         used_entities.add(entity)
         split = "seen" if len(facts) < n_seen else "unseen"
-        rel_idx = len(facts) % 3
-        if rel_idx == 0:
-            city = rng.choice(_CITIES)
-            fact_text = f"Registry fact: {entity} is headquartered in {city}."
-            question = f"Question: Where is {entity} headquartered? Answer:"
-            answer = city
-            relation = "headquarters"
-        elif rel_idx == 1:
-            person = f"{rng.choice(_FIRST_NAMES)} {rng.choice(_LAST_NAMES)}"
-            fact_text = f"Registry fact: The lead director of {entity} is {person}."
-            question = f"Question: Who is the lead director of {entity}? Answer:"
-            answer = person
-            relation = "director"
-        else:
-            code = str(rng.randint(1000, 9999))
-            fact_text = f"Registry fact: The archive code for {entity} is {code}."
-            question = f"Question: What is the archive code for {entity}? Answer:"
-            answer = code
-            relation = "archive_code"
         facts.append(
-            SyntheticFact(
+            _make_synthetic_fact(
                 fact_id=f"fact_{len(facts):04d}",
                 split=split,
-                relation=relation,
                 entity=entity,
-                fact_text=fact_text,
-                question=question,
-                answer=answer,
+                rel_idx=len(facts) % 3,
+                rng=rng,
             )
         )
     return facts[:n_seen], facts[n_seen:]
@@ -706,3 +725,280 @@ def effective_eval_flops_per_token(
 def math_is_finite(val: float) -> bool:
     """Check scalar loss finiteness cleanly."""
     return math.isfinite(val)
+
+
+@dataclass(frozen=True)
+class HardRagItem:
+    """One Hard-RAG evaluation item across matched, paraphrase, or abstention slices."""
+
+    item_id: str
+    slice_name: str  # "matched_unseen" | "paraphrase_unseen" | "missing_abstention"
+    entity: str
+    question: str
+    expected_answer: str
+
+
+def _format_paraphrase_question(fact: SyntheticFact, rng: random.Random) -> str:
+    """Format a natural conversational prompt for a synthetic entity fact."""
+    if fact.relation == "headquarters":
+        templates = (
+            f"Tell me which city {fact.entity} is headquartered in.",
+            f"Where is {fact.entity} headquartered?",
+            f"Which city serves as the headquarters of {fact.entity}?",
+        )
+    elif fact.relation == "director":
+        templates = (
+            f"Who serves as the lead director of {fact.entity}?",
+            f"Name the lead director for {fact.entity}.",
+            f"Can you tell me who leads {fact.entity} as director?",
+        )
+    else:
+        templates = (
+            f"Share the archive code assigned to {fact.entity}.",
+            f"What is the archive code for {fact.entity}?",
+            f"Look up the archive code for {fact.entity}.",
+        )
+    return rng.choice(templates)
+
+
+def _generate_tagged_facts(
+    *,
+    tag_prefix: str,
+    split: str,
+    count: int,
+    rng: random.Random,
+) -> list[SyntheticFact]:
+    """Generate synthetic facts in an isolated entity namespace."""
+    facts: list[SyntheticFact] = []
+    for idx in range(count):
+        a = _SYLLABLES_A[idx % len(_SYLLABLES_A)]
+        b = _SYLLABLES_B[(idx // len(_SYLLABLES_A)) % len(_SYLLABLES_B)]
+        entity = f"{a}{b}-{tag_prefix}{idx:04d}"
+        facts.append(
+            _make_synthetic_fact(
+                fact_id=f"{split}_{idx:04d}",
+                split=split,
+                entity=entity,
+                rel_idx=idx % 3,
+                rng=rng,
+            )
+        )
+    return facts
+
+
+def build_hard_rag_suite(
+    *,
+    seed: int = 20260301,
+    n_matched: int = 100,
+    n_paraphrase: int = 100,
+    n_abstention: int = 100,
+    abstention_answer: str = "Unknown",
+) -> tuple[list[SyntheticFact], list[HardRagItem]]:
+    """Build a 3-slice Hard-RAG stress suite disjoint from training entities.
+
+    Returns ``(bank_facts, items)`` where:
+      - ``matched_unseen`` + ``paraphrase_unseen`` facts are stored in ``bank_facts``
+      - ``missing_abstention`` entities are strictly omitted from ``bank_facts``
+        and expect ``abstention_answer`` instead of copying a retrieved distractor.
+    """
+    if n_matched < 0 or n_paraphrase < 0 or n_abstention < 0:
+        raise ValueError("Slice counts must be non-negative")
+    if n_matched + n_paraphrase + n_abstention == 0:
+        raise ValueError("Hard-RAG suite requires at least one item")
+    if not abstention_answer.strip():
+        raise ValueError("abstention_answer must be non-empty")
+
+    rng = random.Random(seed)
+    matched_facts = _generate_tagged_facts(
+        tag_prefix="RG", split="hard_matched", count=n_matched, rng=rng
+    )
+    para_facts = _generate_tagged_facts(
+        tag_prefix="RP", split="hard_para", count=n_paraphrase, rng=rng
+    )
+    absent_facts = _generate_tagged_facts(
+        tag_prefix="RA", split="hard_absent", count=n_abstention, rng=rng
+    )
+
+    bank_facts = matched_facts + para_facts
+    items: list[HardRagItem] = []
+    for fact in matched_facts:
+        items.append(
+            HardRagItem(
+                item_id=fact.fact_id,
+                slice_name="matched_unseen",
+                entity=fact.entity,
+                question=fact.question,
+                expected_answer=fact.answer,
+            )
+        )
+    for fact in para_facts:
+        items.append(
+            HardRagItem(
+                item_id=fact.fact_id,
+                slice_name="paraphrase_unseen",
+                entity=fact.entity,
+                question=_format_paraphrase_question(fact, rng),
+                expected_answer=fact.answer,
+            )
+        )
+    for idx, fact in enumerate(absent_facts):
+        q_text = (
+            fact.question if idx % 2 == 0 else _format_paraphrase_question(fact, rng)
+        )
+        items.append(
+            HardRagItem(
+                item_id=fact.fact_id,
+                slice_name="missing_abstention",
+                entity=fact.entity,
+                question=q_text,
+                expected_answer=abstention_answer.strip(),
+            )
+        )
+    return bank_facts, items
+
+
+def build_synthetic_sft_examples(
+    *,
+    seed: int = 20260401,
+    n_facts: int = 400,
+    n_abstention: int = 200,
+    abstention_answer: str = "Unknown",
+) -> tuple[list[SyntheticFact], list[dict[str, str]]]:
+    """Generate disjoint SFT training examples for grounded RAG and abstention."""
+    if n_facts < 0 or n_abstention < 0:
+        raise ValueError("SFT counts must be non-negative")
+    if n_facts + n_abstention == 0:
+        raise ValueError("At least one synthetic SFT example is required")
+    rng = random.Random(seed)
+    bank_facts = _generate_tagged_facts(
+        tag_prefix="SF", split="sft_fact", count=n_facts, rng=rng
+    )
+    absent_facts = _generate_tagged_facts(
+        tag_prefix="SA", split="sft_absent", count=n_abstention, rng=rng
+    )
+    examples: list[dict[str, str]] = []
+    for idx, fact in enumerate(bank_facts):
+        prompt = (
+            fact.question if idx % 3 == 0 else _format_paraphrase_question(fact, rng)
+        )
+        examples.append(
+            {
+                "prompt": prompt,
+                "response": fact.answer,
+                "source": "synthetic_sft_grounded",
+            }
+        )
+    for idx, fact in enumerate(absent_facts):
+        prompt = (
+            fact.question if idx % 2 == 0 else _format_paraphrase_question(fact, rng)
+        )
+        examples.append(
+            {
+                "prompt": prompt,
+                "response": abstention_answer.strip(),
+                "source": "synthetic_sft_abstention",
+            }
+        )
+    return bank_facts, examples
+
+
+def load_sft_records(path: Path) -> list[dict[str, str]]:
+    """Load validated JSONL SFT records (prompt/response or chat messages)."""
+    assert_not_locked_path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing SFT JSONL file: {path}")
+    records: list[dict[str, str]] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line_no, raw in enumerate(handle, 1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            row = json.loads(stripped)
+            if not isinstance(row, dict):
+                raise ValueError(f"Expected JSON object in {path}:{line_no}")
+            if "messages" in row:
+                msgs = row["messages"]
+                if not isinstance(msgs, list) or len(msgs) < 2:
+                    raise ValueError(
+                        f"Invalid messages list in {path}:{line_no}; need >=2 turns"
+                    )
+                for m in msgs:
+                    if (
+                        not isinstance(m, dict)
+                        or not isinstance(m.get("role"), str)
+                        or not isinstance(m.get("content"), str)
+                    ):
+                        raise ValueError(
+                            f"Every message in {path}:{line_no} requires string 'role' and 'content'"
+                        )
+                last = msgs[-1]
+                if last["role"] != "assistant":
+                    raise ValueError(
+                        f"Final message must be assistant in {path}:{line_no}"
+                    )
+                response = last["content"].strip()
+                prior = [
+                    f"{m['role'].strip().capitalize()}: {m['content'].strip()}"
+                    for m in msgs[:-1]
+                ]
+                if any(
+                    not m["content"].strip() or not m["role"].strip() for m in msgs[:-1]
+                ):
+                    raise ValueError(f"Empty role or content in {path}:{line_no}")
+                prompt = "\n".join(prior) + "\nAssistant:" if prior else ""
+            elif "prompt" in row and "response" in row:
+                prompt = str(row["prompt"]).rstrip()
+                response = str(row["response"]).strip()
+            else:
+                raise ValueError(
+                    f"Record in {path}:{line_no} needs ('prompt','response') or 'messages'"
+                )
+            if not prompt or not response:
+                raise ValueError(f"Empty prompt or response in {path}:{line_no}")
+            rec: dict[str, str] = {
+                "prompt": prompt,
+                "response": response,
+                "source": str(row.get("source", "jsonl_sft")),
+            }
+            ctx = row.get("context") or row.get("memory")
+            if isinstance(ctx, str) and ctx.strip():
+                rec["context"] = ctx.strip()
+            records.append(rec)
+    if not records:
+        raise ValueError(f"No SFT records found in {path}")
+    return records
+
+
+def encode_sft_pair(
+    prompt: str,
+    response: str,
+    encode_fn: Callable[[str], list[int]],
+    *,
+    max_seq: int,
+    pad_id: int = 0,
+) -> tuple[list[int], list[int]]:
+    """Encode an SFT (prompt, response) pair with -100 masking on prompt & padding."""
+    prompt_clean = prompt.rstrip()
+    response_clean = response.strip()
+    if not prompt_clean or not response_clean:
+        raise ValueError("SFT prompt and response must both be non-empty")
+
+    prompt_ids, target_base = encode_probe_pair(
+        prompt_clean, response_clean, encode_fn, max_seq=max_seq
+    )
+    newline_ids = [int(i) for i in encode_fn("\n")]
+    target_ids = target_base + newline_ids
+    full_ids = prompt_ids + target_ids
+    if len(full_ids) - 1 > max_seq:
+        raise ValueError(
+            f"Encoded SFT sequence length {len(full_ids) - 1} exceeds max_seq={max_seq}"
+        )
+    xs = full_ids[:-1]
+    ys = ([-100] * (len(prompt_ids) - 1)) + target_ids
+    if len(xs) != len(ys):
+        raise AssertionError("Mismatched xs and ys lengths in encode_sft_pair")
+    if len(xs) < max_seq:
+        pad_count = max_seq - len(xs)
+        xs = xs + [pad_id] * pad_count
+        ys = ys + [-100] * pad_count
+    return xs, ys
