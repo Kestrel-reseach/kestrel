@@ -282,10 +282,6 @@ def test_hard_rag_and_sft_builders_are_disjoint_and_deterministic() -> None:
 
 
 def test_encode_sft_pair_masks_prompt_and_padding() -> None:
-    from tokenizers import Tokenizer
-    from tokenizers.models import WordLevel
-    from tokenizers.pre_tokenizers import Whitespace
-
     vocab = {
         "<unk>": 0,
         "Where": 1,
@@ -294,11 +290,9 @@ def test_encode_sft_pair_masks_prompt_and_padding() -> None:
         "Aurelia": 4,
         "Unknown": 5,
     }
-    tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
-    tok.pre_tokenizer = Whitespace()
 
     def enc(text: str) -> list[int]:
-        return [int(i) for i in tok.encode(text).ids]
+        return [vocab.get(tok, 0) for tok in text.split()]
 
     xs, ys = encode_sft_pair("Where is Kestrel", "Aurelia", enc, max_seq=8)
     assert len(xs) == 8 and len(ys) == 8
