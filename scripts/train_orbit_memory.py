@@ -608,6 +608,7 @@ def run_orbit_memory_experiment(
                             "d_model": d_model,
                             "d_ff": cfg.d_ff,
                             "n_layers": n_layers,
+                            "n_heads": n_heads,
                             "loop_count": loop_count,
                             "seq_len": seq_len,
                         },
