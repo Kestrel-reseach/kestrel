@@ -276,3 +276,245 @@ def test_train_orbit_memory_rejects_both_bf16_and_fp16(tmp_path: Path) -> None:
             fp16=True,
             steps=1,
         )
+
+
+def test_encode_fact_example_ends_with_newline_stop() -> None:
+    from scripts.train_orbit_memory import _encode_fact_example
+
+    class _Enc:
+        def __init__(self, ids: list[int]) -> None:
+            self.ids = ids
+
+    class _Tok:
+        def encode(self, text: str) -> _Enc:
+            return _Enc([10 if ch == "\n" else ord(ch) for ch in text])
+
+    seen, _ = build_synthetic_fact_dataset(seed=5, n_seen=1, n_unseen=1)
+    xs, ys, query = _encode_fact_example(seen[0], _Tok(), seq_len=96)
+    assert query == seen[0].question
+    assert seen[0].answer not in query
+    active_ys = [t for t in ys if t != -100]
+    assert active_ys[-1] == 10
+    assert len(xs) == 96 and len(ys) == 96
+
+
+def test_orbit_memory_grad_checkpoint_matches_outputs_and_grads() -> None:
+    torch = pytest.importorskip("torch")
+
+    cfg = OrbitConfig(
+        vocab=32,
+        d_model=16,
+        n_layers_total=4,
+        n_heads=2,
+        d_ff=32,
+        max_seq=8,
+        loop_count=2,
+    )
+    x = torch.randint(0, cfg.vocab, (2, 6))
+    mem = torch.randint(0, cfg.vocab, (2, 4))
+    torch.manual_seed(17)
+    plain = build_orbit_memory_model(cfg, "Orbit_Memory", use_checkpoint=False)
+    torch.manual_seed(17)
+    ckpt = build_orbit_memory_model(cfg, "Orbit_Memory", use_checkpoint=True)
+    plain.train()
+    ckpt.train()
+    out_plain, _ = plain(x, mem_idx=mem)
+    out_ckpt, _ = ckpt(x, mem_idx=mem)
+    assert torch.allclose(out_plain, out_ckpt)
+    out_ckpt.sum().backward()
+    assert ckpt.core.ln1.weight.grad is not None
+    assert ckpt.mem_gate.weight.grad is not None
+    assert ckpt.halt_gate.weight.grad is not None
+
+
+def test_load_token_memmap_and_resume_workflow(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    from kestrel.orbit_memory import load_token_memmap
+    from scripts.train_orbit_memory import run_orbit_memory_experiment
+
+    bad_bin = tmp_path / "bad.bin"
+    bad_bin.write_bytes(b"\x01\x02\x03")
+    with pytest.raises(ValueError, match="even byte size"):
+        load_token_memmap(bad_bin)
+
+    vocab = {
+        "<unk>": 0,
+        "the": 1,
+        "quick": 2,
+        "fox": 3,
+        "Registry": 4,
+        "fact:": 5,
+        "Question:": 6,
+        "Answer:": 7,
+        "Aurelia": 8,
+        "Where": 9,
+        "is": 10,
+        "headquartered": 11,
+        "in": 12,
+    }
+    tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = Whitespace()
+    tok_path = tmp_path / "tok.json"
+    tok.save(str(tok_path))
+
+    train_bin = tmp_path / "train.bin"
+    held_bin = tmp_path / "heldout.bin"
+    arr = np.array(([1, 2, 3] * 80), dtype=np.uint16)
+    arr.tofile(train_bin)
+    arr[:120].tofile(held_bin)
+    mm = load_token_memmap(train_bin)
+    assert len(mm) == 240
+
+    out_dir = tmp_path / "resume_out"
+    res1 = run_orbit_memory_experiment(
+        variant="Orbit_Memory",
+        train_corpus=train_bin,
+        heldout_corpus=held_bin,
+        bpe_tokenizer=tok_path,
+        out_dir=out_dir,
+        steps=2,
+        batch_size=2,
+        seq_len=16,
+        mem_len=8,
+        d_model=16,
+        d_ff=32,
+        n_heads=2,
+        n_layers=4,
+        loop_count=2,
+        n_seen_facts=4,
+        n_unseen_facts=2,
+        eval_seen_limit=2,
+        log_every=1,
+        ckpt_every=2,
+        eval_batches=1,
+    )
+    assert res1["tokens_seen"] == 64
+    ckpt_path = out_dir / "ckpt_final.pt"
+    assert ckpt_path.is_file()
+
+    with pytest.raises(ValueError, match="d_model"):
+        run_orbit_memory_experiment(
+            variant="Orbit_Memory",
+            train_corpus=train_bin,
+            heldout_corpus=held_bin,
+            bpe_tokenizer=tok_path,
+            out_dir=out_dir,
+            steps=4,
+            batch_size=2,
+            seq_len=16,
+            mem_len=8,
+            d_model=32,
+            d_ff=64,
+            n_heads=2,
+            n_layers=4,
+            loop_count=2,
+            resume=ckpt_path,
+        )
+
+    res2 = run_orbit_memory_experiment(
+        variant="Orbit_Memory",
+        train_corpus=train_bin,
+        heldout_corpus=held_bin,
+        bpe_tokenizer=tok_path,
+        out_dir=out_dir,
+        steps=4,
+        batch_size=2,
+        seq_len=16,
+        mem_len=8,
+        d_model=16,
+        d_ff=32,
+        n_heads=2,
+        n_layers=4,
+        loop_count=2,
+        n_seen_facts=4,
+        n_unseen_facts=2,
+        eval_seen_limit=2,
+        resume=ckpt_path,
+        log_every=1,
+        ckpt_every=2,
+        eval_batches=1,
+    )
+    assert res2["start_step"] == 3
+    assert res2["tokens_seen"] == 128
+    assert [row["step"] for row in res2["history"]] == [1, 2, 3, 4]
+
+
+def _ddp_worker(rank: int, world_size: int, port: int, base_dir_str: str) -> None:
+    import os
+    from scripts.train_orbit_memory import run_orbit_memory_experiment
+
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    base_dir = Path(base_dir_str)
+    run_orbit_memory_experiment(
+        variant="Orbit_Memory",
+        train_corpus=base_dir / "train.bin",
+        heldout_corpus=base_dir / "heldout.bin",
+        bpe_tokenizer=base_dir / "tok.json",
+        out_dir=base_dir / "ddp_out",
+        steps=2,
+        batch_size=2,
+        seq_len=16,
+        mem_len=8,
+        d_model=16,
+        d_ff=32,
+        n_heads=2,
+        n_layers=4,
+        loop_count=2,
+        n_seen_facts=4,
+        n_unseen_facts=2,
+        eval_seen_limit=2,
+        log_every=1,
+        ckpt_every=2,
+        eval_batches=1,
+    )
+
+
+def test_train_orbit_memory_ddp_two_ranks_cpu_gloo(tmp_path: Path) -> None:
+    import multiprocessing as mp
+    import socket
+
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    vocab = {"<unk>": 0, "the": 1, "quick": 2, "fox": 3}
+    tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = Whitespace()
+    tok.save(str(tmp_path / "tok.json"))
+    arr = np.array(([1, 2, 3] * 80), dtype=np.uint16)
+    arr.tofile(tmp_path / "train.bin")
+    arr[:120].tofile(tmp_path / "heldout.bin")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    procs = [
+        ctx.Process(target=_ddp_worker, args=(rank, 2, free_port, str(tmp_path)))
+        for rank in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=60)
+        assert p.exitcode == 0
+
+    out_json = tmp_path / "ddp_out" / "Orbit_Memory.json"
+    assert out_json.is_file()
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["world_size"] == 2
+    assert data["tokens_seen"] == 128
+    assert (tmp_path / "ddp_out" / "ckpt_final.pt").is_file()
