@@ -235,6 +235,21 @@ def load_corpus_texts(path: Path) -> list[str]:
     return [raw_text]
 
 
+def load_token_memmap(path: Path) -> Any:
+    """Open a pre-tokenized uint16 .bin token file as a read-only numpy memmap."""
+    import numpy as np
+
+    assert_not_locked_path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing binary token file: {path}")
+    byte_size = path.stat().st_size
+    if byte_size == 0 or byte_size % 2 != 0:
+        raise ValueError(
+            f"Expected non-empty uint16 .bin token file (even byte size), got {byte_size}"
+        )
+    return np.memmap(path, dtype=np.uint16, mode="r")
+
+
 _BM25_TOK = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
@@ -262,6 +277,7 @@ class FastMemoryIndex:
         pad_id: int = 0,
         k1: float = 1.5,
         b: float = 0.75,
+        build_store: bool = True,
     ) -> None:
         if len(chunks) != len(chunk_token_ids):
             raise ValueError("chunks and chunk_token_ids must match in length")
@@ -271,7 +287,8 @@ class FastMemoryIndex:
         self.pad_id = pad_id
         self.vectorizer = HashVectorizer(dimension=dimension)
         self.store = KnowledgeStore(store_dir, vectorizer=self.vectorizer)
-        self.store.build(chunks)
+        if build_store:
+            self.store.build(chunks)
         self.chunks = chunks
 
         padded: list[list[int]] = []
@@ -370,6 +387,7 @@ def build_orbit_memory_model(
     *,
     halt_threshold: float = 0.90,
     mem_threshold: float = 0.50,
+    use_checkpoint: bool = False,
 ) -> Any:
     """Construct one of the 3 Phase 2 models (O2, B1_retrieval, Orbit_Memory)."""
     if variant not in VARIANTS:
@@ -377,6 +395,7 @@ def build_orbit_memory_model(
 
     import torch
     import torch.nn as nn
+    from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
     class CausalSelfAttnBlock(nn.Module):
         def __init__(self) -> None:
@@ -430,6 +449,7 @@ def build_orbit_memory_model(
             self.variant = variant
             self.halt_threshold = halt_threshold
             self.mem_threshold = mem_threshold
+            self.use_checkpoint = use_checkpoint
             self.embed = nn.Embedding(cfg.vocab, cfg.d_model)
             self.pos = nn.Embedding(cfg.max_seq, cfg.d_model)
             nn.init.normal_(self.embed.weight, std=0.02)
@@ -464,6 +484,11 @@ def build_orbit_memory_model(
             self.head = nn.Linear(cfg.d_model, cfg.vocab, bias=False)
             self.head.weight = self.embed.weight
 
+        def _run_block(self, block: nn.Module, x: torch.Tensor) -> torch.Tensor:
+            if self.use_checkpoint and self.training and torch.is_grad_enabled():
+                return grad_checkpoint(block, x, use_reentrant=False)
+            return block(x)
+
         def forward(
             self,
             idx: torch.Tensor,
@@ -479,7 +504,7 @@ def build_orbit_memory_model(
                 mem_emb = self.embed(mem_idx)
                 mid = len(self.blocks) // 2
                 for i, block in enumerate(self.blocks):
-                    x = block(x)
+                    x = self._run_block(block, x)
                     if i == mid - 1:
                         x = x + self.mem_attn(x, mem_emb)
                 logits = self.head(self.ln_f(x))
@@ -492,7 +517,7 @@ def build_orbit_memory_model(
                 return logits, stats
 
             for block in self.prelude:
-                x = block(x)
+                x = self._run_block(block, x)
             injected = x
 
             if self.variant == "O2":
@@ -502,9 +527,9 @@ def build_orbit_memory_model(
                     else cfg.loop_count
                 )
                 for _ in range(loops):
-                    x = self.core(x + injected)
+                    x = self._run_block(self.core, x + injected)
                 for block in self.coda:
-                    x = block(x)
+                    x = self._run_block(block, x)
                 logits = self.head(self.ln_f(x))
                 stats["mean_loops"] = x.new_tensor(float(loops))
                 stats["mean_mem_gate"] = x.new_tensor(0.0)
@@ -541,7 +566,7 @@ def build_orbit_memory_model(
                 for step in range(cfg.loop_count):
                     still_running = remainders > 1e-6
                     run_f = still_running.to(torch.float32)
-                    cur = self.core(cur + injected.to(cur.dtype))
+                    cur = self._run_block(self.core, cur + injected.to(cur.dtype))
                     g_mem = torch.sigmoid(self.mem_gate(cur).float())
                     cur = cur + g_mem.to(cur.dtype) * self.mem_attn(cur, mem_emb)
                     p_halt = torch.sigmoid(self.halt_gate(cur).float())
@@ -586,7 +611,7 @@ def build_orbit_memory_model(
                 for step in range(cfg.loop_count):
                     still_running = remainders > 1e-6
                     run_f = still_running.to(torch.float32)
-                    cur = self.core(cur + injected.to(cur.dtype))
+                    cur = self._run_block(self.core, cur + injected.to(cur.dtype))
                     g_mem = torch.sigmoid(self.mem_gate(cur).float())
                     use_mem = (g_mem >= self.mem_threshold) & still_running
                     mem_calls += float(use_mem.sum().item())
@@ -624,7 +649,7 @@ def build_orbit_memory_model(
                 stats["eval_mem_rate"] = mem_rate
 
             for block in self.coda:
-                x = block(x)
+                x = self._run_block(block, x)
             logits = self.head(self.ln_f(x))
             return logits, stats
 

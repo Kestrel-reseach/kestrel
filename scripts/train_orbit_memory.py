@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Phase 2 (Stage 3 / Issue #132): Orbit-Memory 3-arm pilot trainer and evaluator.
+"""Phase 2+3 (Stage 3 / Issue #132): Orbit-Memory trainer with DDP & resume support.
 
 Trains and evaluates one matched arm on combined prose + synthetic factual QA:
   - O2: looped sandwich core, no memory
   - B1_retrieval: param-matched plain blocks, always-on memory read, no loops
   - Orbit_Memory: O2 + learned memory gate + ACT early-exit gate
 
-Measures general held-out prose loss, seen vs unseen synthetic factual QA
-accuracy & target loss, actual executed loops, memory read rate, and effective
-FLOPs/token. Keeps locked splits completely untouched (`assert_not_locked_path`).
+Supports single-GPU, multi-GPU DDP via ``torchrun`` (e.g. Kaggle 2x T4),
+atomic resumable checkpoints (``--resume``), pre-tokenized uint16 ``.bin``
+memmap corpora, and optional ``--grad-checkpoint``. Keeps locked splits
+completely untouched (``assert_not_locked_path``).
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import os
 import random
 import sys
 import time
@@ -40,6 +42,7 @@ from kestrel.orbit_memory import (  # noqa: E402
     effective_eval_flops_per_token,
     fact_answer_match,
     load_corpus_texts,
+    load_token_memmap,
     math_is_finite,
     variant_memory_accounting,
 )
@@ -56,14 +59,58 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _atomic_torch_save(payload: dict[str, Any], target_path: Path) -> None:
+    import torch
+
+    tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, target_path)
+
+
+def _load_corpus_tokens_and_snippets(
+    path: Path, tokenizer: Any, *, max_corpus_chunks: int = 1500
+) -> tuple[Any, list[str]]:
+    assert_not_locked_path(path)
+    if path.suffix.lower() == ".bin":
+        tokens = load_token_memmap(path)
+        n_toks = len(tokens)
+        vocab_size = int(tokenizer.get_vocab_size())
+        head_sample = [int(t) for t in tokens[: min(4096, n_toks)]]
+        if head_sample and max(head_sample) >= vocab_size:
+            raise ValueError(
+                f"Token ID {max(head_sample)} in {path} exceeds vocab_size={vocab_size}"
+            )
+        snippets: list[str] = []
+        span = 40
+        if n_toks >= span and max_corpus_chunks > 0:
+            step = max(span, n_toks // max_corpus_chunks)
+            for start in range(0, n_toks - span + 1, step):
+                text = tokenizer.decode([int(t) for t in tokens[start : start + span]])
+                cleaned = " ".join(text.split())
+                if cleaned:
+                    snippets.append(cleaned)
+                if len(snippets) >= max_corpus_chunks:
+                    break
+        return tokens, snippets
+
+    texts = load_corpus_texts(path)
+    tokens = encode_with_tokenizer("\n".join(texts), tokenizer)
+    snippets = []
+    for text in texts[:max_corpus_chunks]:
+        snippet = " ".join(text.split()[:40])
+        if snippet:
+            snippets.append(snippet)
+    return tokens, snippets
+
+
 def _build_memory_bank(
     *,
     store_dir: Path,
-    train_texts: list[str],
+    corpus_snippets: list[str],
     facts: list[SyntheticFact],
     tokenizer: Any,
     mem_len: int,
-    max_corpus_chunks: int = 1500,
+    build_store: bool = True,
 ) -> FastMemoryIndex:
     chunks: list[Chunk] = []
     token_ids: list[list[int]] = []
@@ -72,10 +119,7 @@ def _build_memory_bank(
             Chunk(chunk_id=fact.fact_id, text=fact.fact_text, source=fact.split)
         )
         token_ids.append([int(i) for i in tokenizer.encode(fact.fact_text).ids])
-    for idx, text in enumerate(train_texts[:max_corpus_chunks]):
-        snippet = " ".join(text.split()[:40])
-        if not snippet:
-            continue
+    for idx, snippet in enumerate(corpus_snippets):
         chunks.append(
             Chunk(chunk_id=f"corpus_{idx:05d}", text=snippet, source="corpus")
         )
@@ -85,14 +129,15 @@ def _build_memory_bank(
         chunks=chunks,
         chunk_token_ids=token_ids,
         mem_len=mem_len,
+        build_store=build_store,
     )
 
 
 def _encode_fact_example(
     fact: SyntheticFact, tokenizer: Any, seq_len: int
 ) -> tuple[list[int], list[int], str]:
-    """Build one padded (xs, ys, query_text) QA sample without inline fact text."""
-    text = f"{fact.question} {fact.answer}"
+    """Build one padded (xs, ys, query_text) QA sample ending with newline stop."""
+    text = f"{fact.question} {fact.answer}\n"
     ids = [int(i) for i in tokenizer.encode(text).ids][: seq_len + 1]
     if len(ids) < 2:
         raise ValueError(f"Encoded fact too short: {fact.fact_id}")
@@ -108,7 +153,7 @@ def _encode_fact_example(
 
 def _sample_mixed_batch(
     *,
-    corpus_tokens: list[int],
+    corpus_tokens: Any,
     seen_facts: list[SyntheticFact],
     tokenizer: Any,
     mem_index: FastMemoryIndex,
@@ -120,6 +165,7 @@ def _sample_mixed_batch(
 ) -> tuple[Any, Any, Any]:
     import torch
 
+    n_corpus = len(corpus_tokens)
     xs_list: list[list[int]] = []
     ys_list: list[list[int]] = []
     queries: list[str] = []
@@ -132,11 +178,13 @@ def _sample_mixed_batch(
             ys_list.append(y_seq)
             queries.append(query)
         else:
-            start = rng.randrange(0, len(corpus_tokens) - seq_len - 1)
-            xs_list.append(corpus_tokens[start : start + seq_len])
-            ys_list.append(corpus_tokens[start + 1 : start + seq_len + 1])
+            start = rng.randrange(0, n_corpus - seq_len - 1)
+            xs_list.append([int(t) for t in corpus_tokens[start : start + seq_len]])
+            ys_list.append(
+                [int(t) for t in corpus_tokens[start + 1 : start + seq_len + 1]]
+            )
             prefix_start = max(0, start - 96)
-            prefix_ids = corpus_tokens[prefix_start:start]
+            prefix_ids = [int(t) for t in corpus_tokens[prefix_start:start]]
             queries.append(tokenizer.decode(prefix_ids) if prefix_ids else "context")
 
     mem_ids = mem_index.lookup_token_ids(queries)
@@ -152,7 +200,7 @@ def _eval_prose_heldout(
     model: Any,
     cfg: OrbitConfig,
     variant: str,
-    held_tokens: list[int],
+    held_tokens: Any,
     tokenizer: Any,
     mem_index: FastMemoryIndex,
     batch_size: int,
@@ -282,6 +330,34 @@ def _eval_factual_qa(
     }
 
 
+def _validate_resume_checkpoint(
+    ckpt: Any,
+    resume_path: Path,
+    *,
+    variant: str,
+    cfg: OrbitConfig,
+) -> None:
+    if not isinstance(ckpt, dict) or "model" not in ckpt:
+        raise ValueError(f"Invalid checkpoint structure in {resume_path}")
+    saved_cfg = ckpt.get("config")
+    if saved_cfg is not None:
+        expected = {
+            "variant": variant,
+            "vocab": cfg.vocab,
+            "d_model": cfg.d_model,
+            "d_ff": cfg.d_ff,
+            "n_layers": cfg.n_layers_total,
+            "loop_count": cfg.loop_count,
+            "seq_len": cfg.max_seq,
+        }
+        for key, exp_val in expected.items():
+            if saved_cfg.get(key) != exp_val:
+                raise ValueError(
+                    f"Resume checkpoint {resume_path} mismatch on {key}: "
+                    f"ckpt={saved_cfg.get(key)!r} vs cli={exp_val!r}"
+                )
+
+
 def run_orbit_memory_experiment(
     *,
     variant: str,
@@ -309,243 +385,354 @@ def run_orbit_memory_experiment(
     gate_warmup_steps: int | None = None,
     bf16: bool = False,
     fp16: bool = False,
+    grad_checkpoint: bool = False,
+    resume: Path | None = None,
     log_every: int = 500,
     ckpt_every: int = 5000,
     eval_batches: int = 40,
 ) -> dict[str, Any]:
-    """Train and evaluate one Phase 2 Orbit-Memory arm."""
+    """Train and evaluate one Phase 2/3 Orbit-Memory arm (single-GPU or torchrun DDP)."""
     import torch
+    import torch.distributed as dist
     import torch.nn.functional as F
+    from torch.nn.parallel import DistributedDataParallel as DDP
     from tokenizers import Tokenizer
 
-    for path in (train_corpus, heldout_corpus, bpe_tokenizer, out_dir):
+    paths_to_check = [train_corpus, heldout_corpus, bpe_tokenizer, out_dir]
+    if resume is not None:
+        paths_to_check.append(resume)
+    for path in paths_to_check:
         assert_not_locked_path(path)
 
     if variant not in VARIANTS:
         raise ValueError(f"Unknown variant {variant!r}; expected {VARIANTS}")
     if bf16 and fp16:
         raise ValueError("Specify at most one of bf16 or fp16")
+    if resume is not None and not resume.is_file():
+        raise FileNotFoundError(f"Missing resume checkpoint: {resume}")
 
-    torch.manual_seed(seed)
-    random.seed(seed)
-    rng = random.Random(seed)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_distributed = world_size > 1
+    is_main = rank == 0
 
-    bpe = Tokenizer.from_file(str(bpe_tokenizer))
-    vocab_size = int(bpe.get_vocab_size())
-    train_texts = load_corpus_texts(train_corpus)
-    held_texts = load_corpus_texts(heldout_corpus)
-    train_tokens = encode_with_tokenizer("\n".join(train_texts), bpe)
-    held_tokens = encode_with_tokenizer("\n".join(held_texts), bpe)
-    if len(train_tokens) < seq_len * 2 or len(held_tokens) < seq_len * 2:
+    has_cuda = torch.cuda.is_available()
+    if is_distributed and has_cuda and torch.cuda.device_count() < world_size:
         raise RuntimeError(
-            f"Corpus too small: train={len(train_tokens)}, heldout={len(held_tokens)}"
+            f"DDP world_size={world_size} exceeds CUDA device_count={torch.cuda.device_count()}"
+        )
+    ddp_initialized = False
+    if is_distributed:
+        backend = "nccl" if has_cuda else "gloo"
+        dist.init_process_group(backend=backend)
+        ddp_initialized = True
+
+    try:
+        if has_cuda:
+            if is_distributed:
+                torch.cuda.set_device(local_rank)
+                device = f"cuda:{local_rank}"
+            else:
+                device = "cuda"
+            device_name = torch.cuda.get_device_name(
+                local_rank if is_distributed else 0
+            )
+            torch.cuda.reset_peak_memory_stats()
+        else:
+            device = "cpu"
+            device_name = "cpu"
+
+        torch.manual_seed(seed + rank)
+        random.seed(seed + rank)
+        rng = random.Random(seed + rank)
+
+        bpe = Tokenizer.from_file(str(bpe_tokenizer))
+        vocab_size = int(bpe.get_vocab_size())
+        train_tokens, train_snippets = _load_corpus_tokens_and_snippets(
+            train_corpus, bpe
+        )
+        held_tokens, _ = _load_corpus_tokens_and_snippets(
+            heldout_corpus, bpe, max_corpus_chunks=0
+        )
+        if len(train_tokens) < seq_len * 2 or len(held_tokens) < seq_len * 2:
+            raise RuntimeError(
+                f"Corpus too small: train={len(train_tokens)}, heldout={len(held_tokens)}"
+            )
+
+        seen_facts, unseen_facts = build_synthetic_fact_dataset(
+            seed=seed + 100, n_seen=n_seen_facts, n_unseen=n_unseen_facts
+        )
+        if is_main:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        mem_index = _build_memory_bank(
+            store_dir=out_dir / "knowledge_store",
+            corpus_snippets=train_snippets,
+            facts=seen_facts + unseen_facts,
+            tokenizer=bpe,
+            mem_len=mem_len,
+            build_store=is_main,
+        )
+        if is_distributed:
+            dist.barrier()
+
+        cfg = OrbitConfig(
+            vocab=vocab_size,
+            d_model=d_model,
+            d_ff=resolve_d_ff(d_model, d_ff),
+            n_layers_total=n_layers,
+            n_heads=n_heads,
+            max_seq=seq_len,
+            loop_count=loop_count,
+        )
+        raw_model = build_orbit_memory_model(
+            cfg, variant, use_checkpoint=grad_checkpoint
+        ).to(device)
+        opt = torch.optim.AdamW(raw_model.parameters(), lr=learning_rate)
+        use_fp16 = bool(fp16 and has_cuda)
+        use_bf16 = bool(bf16 and has_cuda)
+        scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+
+        start_step = 1
+        elapsed_prev_sec = 0.0
+        tokens_seen_total = 0
+        history: list[dict[str, Any]] = []
+        if resume is not None:
+            ckpt = torch.load(resume, map_location="cpu", weights_only=False)
+            _validate_resume_checkpoint(ckpt, resume, variant=variant, cfg=cfg)
+            raw_model.load_state_dict(ckpt["model"], strict=True)
+            if ckpt.get("optimizer") is not None:
+                opt.load_state_dict(ckpt["optimizer"])
+            if use_fp16 and ckpt.get("scaler") is not None:
+                scaler.load_state_dict(ckpt["scaler"])
+            if is_main and ckpt.get("rng_state") is not None:
+                rng.setstate(ckpt["rng_state"])
+            if isinstance(ckpt.get("history"), list):
+                history = list(ckpt["history"])
+            elapsed_prev_sec = float(ckpt.get("elapsed_prev_sec", 0.0))
+            tokens_seen_total = int(ckpt.get("tokens_seen_total", 0))
+            start_step = int(ckpt["step"]) + 1
+
+        model: Any = (
+            DDP(raw_model, device_ids=[local_rank] if has_cuda else None)
+            if is_distributed
+            else raw_model
         )
 
-    seen_facts, unseen_facts = build_synthetic_fact_dataset(
-        seed=seed + 100, n_seen=n_seen_facts, n_unseen=n_unseen_facts
-    )
-    out_dir.mkdir(parents=True, exist_ok=True)
-    mem_index = _build_memory_bank(
-        store_dir=out_dir / "knowledge_store",
-        train_texts=train_texts,
-        facts=seen_facts + unseen_facts,
-        tokenizer=bpe,
-        mem_len=mem_len,
-    )
+        def autocast_ctx() -> Any:
+            if use_bf16:
+                return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+            if use_fp16:
+                return torch.autocast(device_type="cuda", dtype=torch.float16)
+            return contextlib.nullcontext()
 
-    cfg = OrbitConfig(
-        vocab=vocab_size,
-        d_model=d_model,
-        d_ff=resolve_d_ff(d_model, d_ff),
-        n_layers_total=n_layers,
-        n_heads=n_heads,
-        max_seq=seq_len,
-        loop_count=loop_count,
-    )
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    device_name = torch.cuda.get_device_name(0) if device == "cuda" else "cpu"
-    if device == "cuda":
-        torch.cuda.reset_peak_memory_stats()
+        warmup_steps = (
+            max(1, steps // 10) if gate_warmup_steps is None else gate_warmup_steps
+        )
+        t0 = time.perf_counter()
+        model.train()
+        for step in range(start_step, steps + 1):
+            xs, ys, mem_t = _sample_mixed_batch(
+                corpus_tokens=train_tokens,
+                seen_facts=seen_facts,
+                tokenizer=bpe,
+                mem_index=mem_index,
+                batch_size=batch_size,
+                seq_len=seq_len,
+                fact_fraction=fact_fraction,
+                rng=rng,
+                device=device,
+            )
+            if step <= warmup_steps:
+                reg_scale = 0.0
+            elif step <= 2 * warmup_steps:
+                reg_scale = (step - warmup_steps) / float(max(warmup_steps, 1))
+            else:
+                reg_scale = 1.0
+            with autocast_ctx():
+                logits, stats = model(xs, mem_idx=mem_t)
+                ce_loss = F.cross_entropy(
+                    logits.reshape(-1, cfg.vocab), ys.reshape(-1), ignore_index=-100
+                )
+                loss = (
+                    ce_loss
+                    + (lambda_loop * reg_scale) * stats["loop_reg"]
+                    + (lambda_mem * reg_scale) * stats["mem_reg"]
+                )
+            if not math_is_finite(float(loss.item())):
+                raise RuntimeError(
+                    f"{variant} rank={rank} diverged at step {step}: loss={loss.item()}"
+                )
+            opt.zero_grad()
+            if use_fp16:
+                scaler.scale(loss).backward()
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                opt.step()
+            tokens_seen_total += batch_size * seq_len * world_size
 
-    model = build_orbit_memory_model(cfg, variant).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=learning_rate)
-    use_fp16 = bool(fp16 and device == "cuda")
-    use_bf16 = bool(bf16 and device == "cuda")
-    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+            if is_main and (step == 1 or step % log_every == 0 or step == steps):
+                row = {
+                    "step": step,
+                    "train_ce": round(float(ce_loss.item()), 4),
+                    "train_mean_loops": round(float(stats["mean_loops"].item()), 4),
+                    "train_mem_gate": round(float(stats["mean_mem_gate"].item()), 4),
+                    "elapsed_sec": round(
+                        elapsed_prev_sec + (time.perf_counter() - t0), 2
+                    ),
+                }
+                history.append(row)
+                print(row, flush=True)
 
-    def autocast_ctx() -> Any:
-        if use_bf16:
-            return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-        if use_fp16:
-            return torch.autocast(device_type="cuda", dtype=torch.float16)
-        return contextlib.nullcontext()
+            if is_main and ckpt_every > 0 and (step % ckpt_every == 0 or step == steps):
+                ckpt_path = out_dir / (
+                    "ckpt_final.pt" if step == steps else "ckpt_latest.pt"
+                )
+                _atomic_torch_save(
+                    {
+                        "step": step,
+                        "tokens_seen_total": tokens_seen_total,
+                        "model": raw_model.state_dict(),
+                        "optimizer": opt.state_dict(),
+                        "scaler": scaler.state_dict() if use_fp16 else None,
+                        "rng_state": rng.getstate(),
+                        "history": history,
+                        "elapsed_prev_sec": round(
+                            elapsed_prev_sec + (time.perf_counter() - t0), 2
+                        ),
+                        "config": {
+                            "variant": variant,
+                            "vocab": vocab_size,
+                            "d_model": d_model,
+                            "d_ff": cfg.d_ff,
+                            "n_layers": n_layers,
+                            "loop_count": loop_count,
+                            "seq_len": seq_len,
+                        },
+                    },
+                    ckpt_path,
+                )
 
-    warmup_steps = (
-        max(1, steps // 10) if gate_warmup_steps is None else gate_warmup_steps
-    )
-    history: list[dict[str, Any]] = []
-    t0 = time.perf_counter()
-    model.train()
-    for step in range(1, steps + 1):
-        xs, ys, mem_t = _sample_mixed_batch(
-            corpus_tokens=train_tokens,
-            seen_facts=seen_facts,
+        if is_distributed:
+            dist.barrier()
+
+        session_wall_sec = round(time.perf_counter() - t0, 2)
+        total_wall_sec = round(elapsed_prev_sec + session_wall_sec, 2)
+        peak_vram_gib = (
+            round(torch.cuda.max_memory_allocated() / (1024**3), 3) if has_cuda else 0.0
+        )
+
+        if not is_main:
+            return {"variant": variant, "rank": rank, "world_size": world_size}
+
+        prose_eval = _eval_prose_heldout(
+            model=raw_model,
+            cfg=cfg,
+            variant=variant,
+            held_tokens=held_tokens,
             tokenizer=bpe,
             mem_index=mem_index,
             batch_size=batch_size,
             seq_len=seq_len,
-            fact_fraction=fact_fraction,
-            rng=rng,
+            n_batches=eval_batches,
+            autocast_ctx=autocast_ctx,
+            device=device,
+            seed=seed + 999,
+        )
+        seen_eval_facts = seen_facts[: min(eval_seen_limit, len(seen_facts))]
+        seen_qa = _eval_factual_qa(
+            model=raw_model,
+            cfg=cfg,
+            variant=variant,
+            facts=seen_eval_facts,
+            tokenizer=bpe,
+            mem_index=mem_index,
+            autocast_ctx=autocast_ctx,
             device=device,
         )
-        if step <= warmup_steps:
-            reg_scale = 0.0
-        elif step <= 2 * warmup_steps:
-            reg_scale = (step - warmup_steps) / float(max(warmup_steps, 1))
-        else:
-            reg_scale = 1.0
-        with autocast_ctx():
-            logits, stats = model(xs, mem_idx=mem_t)
-            ce_loss = F.cross_entropy(
-                logits.reshape(-1, cfg.vocab), ys.reshape(-1), ignore_index=-100
-            )
-            loss = (
-                ce_loss
-                + (lambda_loop * reg_scale) * stats["loop_reg"]
-                + (lambda_mem * reg_scale) * stats["mem_reg"]
-            )
-        if not math_is_finite(float(loss.item())):
-            raise RuntimeError(f"{variant} diverged at step {step}: loss={loss.item()}")
-        opt.zero_grad()
-        if use_fp16:
-            scaler.scale(loss).backward()
-            scaler.step(opt)
-            scaler.update()
-        else:
-            loss.backward()
-            opt.step()
+        unseen_qa = _eval_factual_qa(
+            model=raw_model,
+            cfg=cfg,
+            variant=variant,
+            facts=unseen_facts,
+            tokenizer=bpe,
+            mem_index=mem_index,
+            autocast_ctx=autocast_ctx,
+            device=device,
+        )
 
-        if step == 1 or step % log_every == 0 or step == steps:
-            row = {
-                "step": step,
-                "train_ce": round(float(ce_loss.item()), 4),
-                "train_mean_loops": round(float(stats["mean_loops"].item()), 4),
-                "train_mem_gate": round(float(stats["mean_mem_gate"].item()), 4),
-                "elapsed_sec": round(time.perf_counter() - t0, 2),
-            }
-            history.append(row)
-            print(row, flush=True)
-
-        if ckpt_every > 0 and (step % ckpt_every == 0 or step == steps):
-            ckpt_path = out_dir / (
-                "ckpt_final.pt" if step == steps else "ckpt_latest.pt"
-            )
-            torch.save({"step": step, "model": model.state_dict()}, ckpt_path)
-
-    train_wall_sec = round(time.perf_counter() - t0, 2)
-    peak_vram_gib = (
-        round(torch.cuda.max_memory_allocated() / (1024**3), 3)
-        if device == "cuda"
-        else 0.0
-    )
-
-    prose_eval = _eval_prose_heldout(
-        model=model,
-        cfg=cfg,
-        variant=variant,
-        held_tokens=held_tokens,
-        tokenizer=bpe,
-        mem_index=mem_index,
-        batch_size=batch_size,
-        seq_len=seq_len,
-        n_batches=eval_batches,
-        autocast_ctx=autocast_ctx,
-        device=device,
-        seed=seed + 999,
-    )
-    seen_eval_facts = seen_facts[: min(eval_seen_limit, len(seen_facts))]
-    seen_qa = _eval_factual_qa(
-        model=model,
-        cfg=cfg,
-        variant=variant,
-        facts=seen_eval_facts,
-        tokenizer=bpe,
-        mem_index=mem_index,
-        autocast_ctx=autocast_ctx,
-        device=device,
-    )
-    unseen_qa = _eval_factual_qa(
-        model=model,
-        cfg=cfg,
-        variant=variant,
-        facts=unseen_facts,
-        tokenizer=bpe,
-        mem_index=mem_index,
-        autocast_ctx=autocast_ctx,
-        device=device,
-    )
-
-    tokens_seen = steps * batch_size * seq_len
-    result = {
-        "step": "orbit_phase2_memory_pilot",
-        "git_commit": _git_rev(REPO_ROOT),
-        "variant": variant,
-        "device": device,
-        "device_name": device_name,
-        "bf16": use_bf16,
-        "fp16": use_fp16,
-        "train_wall_sec": train_wall_sec,
-        "tokens_seen": tokens_seen,
-        "tokens_per_sec": round(tokens_seen / max(train_wall_sec, 1e-6), 1),
-        "peak_cuda_alloc_gib": peak_vram_gib,
-        "inputs": {
-            "train_corpus": str(train_corpus),
-            "train_corpus_sha256": _sha256_file(train_corpus),
-            "heldout_corpus": str(heldout_corpus),
-            "heldout_corpus_sha256": _sha256_file(heldout_corpus),
-            "tokenizer": str(bpe_tokenizer),
-            "tokenizer_sha256": _sha256_file(bpe_tokenizer),
-            "corpus_train_tokens": len(train_tokens),
-            "corpus_heldout_tokens": len(held_tokens),
-            "store_disk_bytes": mem_index.store.disk_bytes,
-            "store_chunks": len(mem_index.chunks),
-        },
-        "config": {
-            "vocab": vocab_size,
-            "d_model": d_model,
-            "d_ff": cfg.d_ff,
-            "n_layers": n_layers,
-            "n_heads": n_heads,
-            "loop_count": loop_count,
-            "steps": steps,
-            "batch_size": batch_size,
-            "seq_len": seq_len,
-            "mem_len": mem_len,
-            "learning_rate": learning_rate,
-            "seed": seed,
-            "fact_fraction": fact_fraction,
-            "n_seen_facts": n_seen_facts,
-            "n_unseen_facts": n_unseen_facts,
-            "lambda_loop": lambda_loop,
-            "lambda_mem": lambda_mem,
-            "gate_warmup_steps": warmup_steps,
-        },
-        "accounting": variant_memory_accounting(cfg, variant),
-        "history": history,
-        "eval": {
-            "prose_heldout": prose_eval,
-            "seen_facts_qa": seen_qa,
-            "unseen_facts_qa": unseen_qa,
-        },
-        "note": (
-            "Orbit-Memory Phase 2 pilot on Suite v3 train/heldout + synthetic facts; "
-            "locked.jsonl untouched."
-        ),
-    }
-    out_json = out_dir / f"{variant}.json"
-    out_json.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote {out_json}", flush=True)
-    return result
+        tokens_seen = tokens_seen_total
+        result = {
+            "step": "orbit_phase2_memory_pilot",
+            "git_commit": _git_rev(REPO_ROOT),
+            "variant": variant,
+            "device": device,
+            "device_name": device_name,
+            "world_size": world_size,
+            "bf16": use_bf16,
+            "fp16": use_fp16,
+            "grad_checkpoint": bool(grad_checkpoint),
+            "resumed_from": str(resume) if resume is not None else None,
+            "start_step": start_step,
+            "session_wall_sec": session_wall_sec,
+            "train_wall_sec": total_wall_sec,
+            "tokens_seen": tokens_seen,
+            "tokens_per_sec": round(tokens_seen / max(total_wall_sec, 1e-6), 1),
+            "peak_cuda_alloc_gib": peak_vram_gib,
+            "inputs": {
+                "train_corpus": str(train_corpus),
+                "train_corpus_sha256": _sha256_file(train_corpus),
+                "heldout_corpus": str(heldout_corpus),
+                "heldout_corpus_sha256": _sha256_file(heldout_corpus),
+                "tokenizer": str(bpe_tokenizer),
+                "tokenizer_sha256": _sha256_file(bpe_tokenizer),
+                "corpus_train_tokens": len(train_tokens),
+                "corpus_heldout_tokens": len(held_tokens),
+                "store_disk_bytes": mem_index.store.disk_bytes,
+                "store_chunks": len(mem_index.chunks),
+            },
+            "config": {
+                "vocab": vocab_size,
+                "d_model": d_model,
+                "d_ff": cfg.d_ff,
+                "n_layers": n_layers,
+                "n_heads": n_heads,
+                "loop_count": loop_count,
+                "steps": steps,
+                "batch_size": batch_size,
+                "world_size": world_size,
+                "seq_len": seq_len,
+                "mem_len": mem_len,
+                "learning_rate": learning_rate,
+                "seed": seed,
+                "fact_fraction": fact_fraction,
+                "n_seen_facts": n_seen_facts,
+                "n_unseen_facts": n_unseen_facts,
+                "lambda_loop": lambda_loop,
+                "lambda_mem": lambda_mem,
+                "gate_warmup_steps": warmup_steps,
+            },
+            "accounting": variant_memory_accounting(cfg, variant),
+            "history": history,
+            "eval": {
+                "prose_heldout": prose_eval,
+                "seen_facts_qa": seen_qa,
+                "unseen_facts_qa": unseen_qa,
+            },
+            "note": (
+                "Orbit-Memory pilot on public/private non-locked train+heldout + synthetic facts; "
+                "locked.jsonl untouched."
+            ),
+        }
+        out_json = out_dir / f"{variant}.json"
+        out_json.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote {out_json}", flush=True)
+        return result
+    finally:
+        if ddp_initialized:
+            dist.destroy_process_group()
 
 
 def main() -> None:
@@ -575,6 +762,8 @@ def main() -> None:
     parser.add_argument("--gate-warmup-steps", type=int, default=None)
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--fp16", action="store_true")
+    parser.add_argument("--grad-checkpoint", action="store_true")
+    parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--log-every", type=int, default=500)
     parser.add_argument("--ckpt-every", type=int, default=5000)
     parser.add_argument("--eval-batches", type=int, default=40)
@@ -607,6 +796,8 @@ def main() -> None:
         gate_warmup_steps=args.gate_warmup_steps,
         bf16=args.bf16,
         fp16=args.fp16,
+        grad_checkpoint=args.grad_checkpoint,
+        resume=args.resume,
         log_every=args.log_every,
         ckpt_every=args.ckpt_every,
         eval_batches=args.eval_batches,
