@@ -368,6 +368,15 @@ class FastMemoryIndex:
         self.padded_token_ids = padded
 
         tokenized_docs = [_tokenize_bm25(chunk.text) for chunk in chunks]
+        self._doc_token_sets: list[frozenset[str]] = [
+            frozenset(doc) for doc in tokenized_docs
+        ]
+        self._miss_chunk = Chunk(
+            chunk_id="no_match",
+            text="No matching memory record found.",
+            source="miss",
+        )
+        self._miss_token_ids = [pad_id] * mem_len
         n_docs = len(tokenized_docs)
         avgdl = max(sum(len(doc) for doc in tokenized_docs) / float(n_docs), 1.0)
         df: Counter[str] = Counter()
@@ -388,27 +397,62 @@ class FastMemoryIndex:
                 postings.setdefault(term, []).append((doc_idx, weight))
         self._postings = postings
 
-    def lookup(self, queries: list[str]) -> list[tuple[Chunk, list[int]]]:
-        """Retrieve the top-1 BM25 (Chunk, padded token IDs) pair per query."""
+    @staticmethod
+    def _is_identifier_term(term: str) -> bool:
+        return "-" in term or any(ch.isdigit() for ch in term)
+
+    def lookup(
+        self,
+        queries: list[str],
+        *,
+        confidence_gate: bool = False,
+        min_score: float = 0.0,
+    ) -> list[tuple[Chunk, list[int]]]:
+        """Retrieve top-1 BM25 (Chunk, padded token IDs), optionally gating low-confidence misses."""
         if not queries:
             return []
         results: list[tuple[Chunk, list[int]]] = []
         for query in queries:
+            q_terms = set(_tokenize_bm25(query))
             scores: dict[int, float] = {}
-            for term in set(_tokenize_bm25(query)):
+            for term in q_terms:
                 # Weight alphanumeric/numeric identifier terms above generic nouns.
                 q_weight = 2.0 if any(ch.isdigit() for ch in term) else 1.0
                 for doc_idx, weight in self._postings.get(term, ()):
                     scores[doc_idx] = scores.get(doc_idx, 0.0) + q_weight * weight
-            best_idx = (
-                max(scores.items(), key=lambda kv: (kv[1], -kv[0]))[0] if scores else 0
-            )
+            if not scores:
+                if confidence_gate:
+                    results.append((self._miss_chunk, list(self._miss_token_ids)))
+                    continue
+                results.append((self.chunks[0], self.padded_token_ids[0]))
+                continue
+            best_idx = max(scores.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+            if confidence_gate:
+                best_score = scores[best_idx]
+                id_terms = {t for t in q_terms if self._is_identifier_term(t)}
+                id_missing = bool(
+                    id_terms and id_terms.isdisjoint(self._doc_token_sets[best_idx])
+                )
+                if best_score <= min_score or id_missing:
+                    results.append((self._miss_chunk, list(self._miss_token_ids)))
+                    continue
             results.append((self.chunks[best_idx], self.padded_token_ids[best_idx]))
         return results
 
-    def lookup_token_ids(self, queries: list[str]) -> list[list[int]]:
-        """Retrieve the top-1 BM25 chunk's padded token IDs for each query string."""
-        return [token_ids for _, token_ids in self.lookup(queries)]
+    def lookup_token_ids(
+        self,
+        queries: list[str],
+        *,
+        confidence_gate: bool = False,
+        min_score: float = 0.0,
+    ) -> list[list[int]]:
+        """Retrieve top-1 BM25 chunk's padded token IDs for each query string."""
+        return [
+            token_ids
+            for _, token_ids in self.lookup(
+                queries, confidence_gate=confidence_gate, min_score=min_score
+            )
+        ]
 
 
 def memory_adapter_params(cfg: OrbitConfig, *, max_mem_len: int = 64) -> int:

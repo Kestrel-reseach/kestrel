@@ -172,6 +172,7 @@ def run_orbit_memory_sft(
     synthetic_abstentions: int = 200,
     starter_chat_items: int = 0,
     abstention_answer: str = "Unknown",
+    retrieval_gate: bool = False,
     seed: int = 20260401,
     d_model: int | None = None,
     d_ff: int | None = None,
@@ -313,6 +314,7 @@ def run_orbit_memory_sft(
             n_abstention=n_abstention_eval,
             rag_seed=rag_seed,
             abstention_answer=abstention_answer,
+            retrieval_gate=retrieval_gate,
             bf16=bf16,
             fp16=fp16,
             limit=rag_eval_limit,
@@ -378,7 +380,7 @@ def run_orbit_memory_sft(
                         hard_neg_by_rel[item["relation"]]
                     )
 
-        mem_ids = mem_index.lookup_token_ids(queries)
+        mem_ids = mem_index.lookup_token_ids(queries, confidence_gate=retrieval_gate)
         for batch_i, hn_ids in override_mem.items():
             mem_ids[batch_i] = hn_ids
         xs_t = torch.tensor(xs_list, dtype=torch.long, device=device)
@@ -445,6 +447,7 @@ def run_orbit_memory_sft(
             n_abstention=n_abstention_eval,
             rag_seed=rag_seed,
             abstention_answer=abstention_answer,
+            retrieval_gate=retrieval_gate,
             bf16=bf16,
             fp16=fp16,
             limit=rag_eval_limit,
@@ -476,6 +479,7 @@ def run_orbit_memory_sft(
         "starter_chat_items": starter_chat_items,
         "custom_jsonl_records": len(custom_records),
         "abstention_answer": abstention_answer,
+        "retrieval_gate": retrieval_gate,
         "seed": seed,
     }
     config_hash = hashlib.sha256(
@@ -554,6 +558,7 @@ def main() -> None:
     parser.add_argument("--synthetic-abstentions", type=int, default=200)
     parser.add_argument("--starter-chat-items", type=int, default=0)
     parser.add_argument("--abstention-answer", default="Unknown")
+    parser.add_argument("--retrieval-gate", action="store_true")
     parser.add_argument("--seed", type=int, default=20260401)
     parser.add_argument("--d-model", type=int, default=None)
     parser.add_argument("--d-ff", type=int, default=None)
@@ -596,6 +601,7 @@ def main() -> None:
         synthetic_abstentions=args.synthetic_abstentions,
         starter_chat_items=args.starter_chat_items,
         abstention_answer=args.abstention_answer,
+        retrieval_gate=args.retrieval_gate,
         seed=args.seed,
         d_model=args.d_model,
         d_ff=args.d_ff,
