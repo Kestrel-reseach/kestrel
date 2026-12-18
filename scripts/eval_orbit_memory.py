@@ -479,6 +479,7 @@ def _summarize_rag_slice(
     variant: str,
     *,
     include_distractor: bool = False,
+    include_retrieval: bool = False,
 ) -> dict[str, Any]:
     items = len(rows)
     correct = sum(1 for r in rows if r["correct"])
@@ -498,6 +499,12 @@ def _summarize_rag_slice(
         "mem_read_rate": telem["mem_read_rate"],
         "effective_flops_per_token": telem["effective_flops_per_token"],
     }
+    if include_retrieval:
+        ret_hits = sum(1 for r in rows if r.get("retrieval_hit"))
+        summary["retrieval_hits"] = ret_hits
+        summary["retrieval_recall_at_1_pct"] = round(
+            100.0 * ret_hits / max(items, 1), 2
+        )
     if include_distractor:
         halluc = sum(1 for r in rows if r.get("distractor_hallucination"))
         h_low, h_high = wilson_ci(halluc, items)
@@ -594,6 +601,7 @@ def score_loaded_model_on_rag_stress(
                 "target_token_count": scored["target_token_count"],
                 "loops": scored["loops"],
                 "mem_rate": scored["mem_rate"],
+                "retrieval_hit": (chunk.chunk_id == item.item_id),
                 "distractor_hallucination": distractor_hit,
             }
             rows_all.append(row)
@@ -614,6 +622,9 @@ def score_loaded_model_on_rag_stress(
                 cfg,
                 variant,
                 include_distractor=(slice_name == "missing_abstention"),
+                include_retrieval=(
+                    slice_name in ("matched_unseen", "paraphrase_unseen")
+                ),
             )
             for slice_name, slice_rows in by_slice.items()
         },

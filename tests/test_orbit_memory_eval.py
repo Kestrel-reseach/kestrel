@@ -7,10 +7,14 @@ from pathlib import Path
 
 import pytest
 
+from kestrel.knowledge_store import Chunk
 from kestrel.orbit_core import OrbitConfig
 from kestrel.orbit_memory import (
+    FastMemoryIndex,
+    _tokenize_bm25,
     build_hard_rag_suite,
     build_orbit_memory_model,
+    build_starter_chat_sft_examples,
     build_synthetic_fact_dataset,
     build_synthetic_sft_examples,
     encode_sft_pair,
@@ -352,6 +356,46 @@ def test_load_sft_records_validates_formats_and_locked_path(tmp_path: Path) -> N
         load_sft_records(tmp_path / "locked" / "sft.jsonl")
 
 
+def test_bm25_stopword_filtering_and_starter_chat_examples(tmp_path: Path) -> None:
+    filtered = _tokenize_bm25(
+        "Which city serves as the headquarters of Beldoria-RP0006?"
+    )
+    assert "beldoria-rp0006" in filtered
+    assert "which" not in filtered and "the" not in filtered and "of" not in filtered
+    assert _tokenize_bm25("who is it") == ["who", "is", "it"]
+
+    # Ensure a stopword-heavy prose distractor does not beat the rare entity chunk.
+    chunks = [
+        Chunk(
+            chunk_id="prose_city",
+            text="City symbols as the city of the birds and the city council.",
+            source="corpus",
+        ),
+        Chunk(
+            chunk_id="hard_para_0006",
+            text="Registry fact: Beldoria-RP0006 is headquartered in Aurelia.",
+            source="hard_para",
+        ),
+    ]
+    idx = FastMemoryIndex(
+        store_dir=tmp_path / "bm25_stop",
+        chunks=chunks,
+        chunk_token_ids=[[1, 2], [3, 4]],
+        mem_len=4,
+        build_store=False,
+    )
+    hit_chunk, _ = idx.lookup(
+        ["Which city serves as the headquarters of Beldoria-RP0006?"]
+    )[0]
+    assert hit_chunk.chunk_id == "hard_para_0006"
+
+    chat = build_starter_chat_sft_examples(seed=9, count=6)
+    assert len(chat) == 6
+    assert all(row["prompt"] and row["response"] for row in chat)
+    with pytest.raises(ValueError, match="non-negative"):
+        build_starter_chat_sft_examples(count=-1)
+
+
 def test_rag_stress_eval_and_sft_pipeline_end_to_end(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
     from scripts.eval_orbit_memory import evaluate_orbit_memory_on_rag_stress
@@ -405,6 +449,8 @@ def test_rag_stress_eval_and_sft_pipeline_end_to_end(tmp_path: Path) -> None:
     absent_slice = rag_res["by_slice"]["missing_abstention"]
     assert "distractor_hallucination_pct" in absent_slice
     assert 0.0 <= absent_slice["ci_low_pct"] <= absent_slice["ci_high_pct"] <= 100.0
+    assert "retrieval_recall_at_1_pct" in rag_res["by_slice"]["matched_unseen"]
+    assert "retrieval_recall_at_1_pct" in rag_res["by_slice"]["paraphrase_unseen"]
 
     sft_jsonl = tmp_path / "custom_sft.jsonl"
     sft_jsonl.write_text(
@@ -435,8 +481,10 @@ def test_rag_stress_eval_and_sft_pipeline_end_to_end(tmp_path: Path) -> None:
         seq_len=24,
         mem_len=8,
         prose_fraction=0.25,
+        hard_neg_fraction=0.8,
         synthetic_facts=3,
         synthetic_abstentions=3,
+        starter_chat_items=3,
         eval_rag_stress=True,
         n_matched_eval=2,
         n_paraphrase_eval=2,
@@ -448,7 +496,9 @@ def test_rag_stress_eval_and_sft_pipeline_end_to_end(tmp_path: Path) -> None:
     assert summary["rag_stress_before"]["items_evaluated"] == 6
     assert summary["rag_stress_after"]["items_evaluated"] == 6
     assert len(summary["history"]) >= 2
+    assert "lr" in summary["history"][-1]
     assert summary["config"]["train_seq_len"] == 24
+    assert summary["config"]["starter_chat_items"] == 3
 
     # Base checkpoint remains untouched.
     reloaded_base = torch.load(ckpt_path, map_location="cpu", weights_only=False)
