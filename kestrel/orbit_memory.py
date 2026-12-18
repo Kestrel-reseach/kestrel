@@ -320,11 +320,11 @@ class FastMemoryIndex:
                 postings.setdefault(term, []).append((doc_idx, weight))
         self._postings = postings
 
-    def lookup_token_ids(self, queries: list[str]) -> list[list[int]]:
-        """Retrieve the top-1 BM25 chunk's padded token IDs for each query string."""
+    def lookup(self, queries: list[str]) -> list[tuple[Chunk, list[int]]]:
+        """Retrieve the top-1 BM25 (Chunk, padded token IDs) pair per query."""
         if not queries:
             return []
-        results: list[list[int]] = []
+        results: list[tuple[Chunk, list[int]]] = []
         for query in queries:
             scores: dict[int, float] = {}
             for term in set(_tokenize_bm25(query)):
@@ -333,8 +333,12 @@ class FastMemoryIndex:
             best_idx = (
                 max(scores.items(), key=lambda kv: (kv[1], -kv[0]))[0] if scores else 0
             )
-            results.append(self.padded_token_ids[best_idx])
+            results.append((self.chunks[best_idx], self.padded_token_ids[best_idx]))
         return results
+
+    def lookup_token_ids(self, queries: list[str]) -> list[list[int]]:
+        """Retrieve the top-1 BM25 chunk's padded token IDs for each query string."""
+        return [token_ids for _, token_ids in self.lookup(queries)]
 
 
 def memory_adapter_params(cfg: OrbitConfig, *, max_mem_len: int = 64) -> int:
