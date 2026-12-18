@@ -252,6 +252,7 @@ def _score_and_generate_item(
     device: str,
     max_new_tokens: int,
     stop_on_probe_int: bool = False,
+    retrieval_gate: bool = False,
 ) -> dict[str, Any]:
     """Compute target NLL, greedy decoded text, and loop/memory telemetry."""
     import torch
@@ -263,7 +264,7 @@ def _score_and_generate_item(
     prompt_ids, target_ids = encode_probe_pair(
         prompt, target, encode_fn, max_seq=cfg.max_seq
     )
-    chunk, mem_ids = mem_index.lookup([prompt])[0]
+    chunk, mem_ids = mem_index.lookup([prompt], confidence_gate=retrieval_gate)[0]
     mem_t = torch.tensor([mem_ids], device=device, dtype=torch.long)
     full_ids = prompt_ids + target_ids
     full_t = torch.tensor([full_ids], device=device, dtype=torch.long)
@@ -514,6 +515,9 @@ def _summarize_rag_slice(
         )
         summary["distractor_ci_low_pct"] = h_low
         summary["distractor_ci_high_pct"] = h_high
+        misses = sum(1 for r in rows if r.get("retrieval_miss"))
+        summary["retrieval_misses"] = misses
+        summary["retrieval_miss_pct"] = round(100.0 * misses / max(items, 1), 2)
     return summary
 
 
@@ -532,6 +536,7 @@ def score_loaded_model_on_rag_stress(
     n_abstention: int = 100,
     rag_seed: int = 20260301,
     abstention_answer: str = "Unknown",
+    retrieval_gate: bool = False,
     bf16: bool = False,
     fp16: bool = False,
     limit: int | None = None,
@@ -588,6 +593,7 @@ def score_loaded_model_on_rag_stress(
                 device=device,
                 max_new_tokens=max_new_tokens,
                 stop_on_probe_int=False,
+                retrieval_gate=retrieval_gate,
             )
             chunk = scored["chunk"]
             distractor_hit = False
@@ -602,6 +608,7 @@ def score_loaded_model_on_rag_stress(
                 "loops": scored["loops"],
                 "mem_rate": scored["mem_rate"],
                 "retrieval_hit": (chunk.chunk_id == item.item_id),
+                "retrieval_miss": (chunk.source == "miss"),
                 "distractor_hallucination": distractor_hit,
             }
             rows_all.append(row)
@@ -650,6 +657,7 @@ def evaluate_orbit_memory_on_rag_stress(
     n_abstention: int = 100,
     rag_seed: int = 20260301,
     abstention_answer: str = "Unknown",
+    retrieval_gate: bool = False,
     bf16: bool = False,
     fp16: bool = False,
     limit: int | None = None,
@@ -684,6 +692,7 @@ def evaluate_orbit_memory_on_rag_stress(
         n_abstention=n_abstention,
         rag_seed=rag_seed,
         abstention_answer=abstention_answer,
+        retrieval_gate=retrieval_gate,
         bf16=bf16,
         fp16=fp16,
         limit=limit,
@@ -720,6 +729,7 @@ def evaluate_orbit_memory_on_rag_stress(
             "n_paraphrase": n_paraphrase,
             "n_abstention": n_abstention,
             "abstention_answer": abstention_answer,
+            "retrieval_gate": retrieval_gate,
         },
         "accounting": variant_memory_accounting(cfg, eff_variant),
         **metrics,
@@ -740,6 +750,7 @@ def generate_orbit_memory_reply(
     device: str,
     max_new_tokens: int = 32,
     temperature: float = 0.0,
+    retrieval_gate: bool = False,
     bf16: bool = False,
     fp16: bool = False,
 ) -> dict[str, Any]:
@@ -755,18 +766,10 @@ def generate_orbit_memory_reply(
     if len(prompt_ids) >= cfg.max_seq:
         prompt_ids = prompt_ids[-(cfg.max_seq - 1) :]
 
-    chunk, mem_ids = mem_index.lookup([prompt_clean])[0]
+    chunk, mem_ids = mem_index.lookup([prompt_clean], confidence_gate=retrieval_gate)[0]
     mem_t = torch.tensor([mem_ids], device=device, dtype=torch.long)
 
-    autocast_ctx = (
-        torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-        if bf16 and device.startswith("cuda")
-        else (
-            torch.autocast(device_type="cuda", dtype=torch.float16)
-            if fp16 and device.startswith("cuda")
-            else contextlib.nullcontext()
-        )
-    )
+    autocast_ctx = _autocast_ctx(bf16=bf16, fp16=fp16, device=device)
 
     gen_ids: list[int] = []
     loops_trace: list[float] = []
@@ -825,6 +828,7 @@ def main() -> None:
     parser.add_argument("--n-abstention", type=int, default=100)
     parser.add_argument("--rag-seed", type=int, default=20260301)
     parser.add_argument("--abstention-answer", default="Unknown")
+    parser.add_argument("--retrieval-gate", action="store_true")
     parser.add_argument("--d-model", type=int, default=None)
     parser.add_argument("--d-ff", type=int, default=None)
     parser.add_argument("--n-layers", type=int, default=None)
@@ -904,6 +908,7 @@ def main() -> None:
             n_abstention=args.n_abstention,
             rag_seed=args.rag_seed,
             abstention_answer=args.abstention_answer,
+            retrieval_gate=args.retrieval_gate,
             bf16=args.bf16,
             fp16=args.fp16,
             limit=args.limit,
@@ -959,6 +964,7 @@ def main() -> None:
             device=device,
             max_new_tokens=args.max_new_tokens,
             temperature=args.temperature,
+            retrieval_gate=args.retrieval_gate,
             bf16=args.bf16,
             fp16=args.fp16,
         )
@@ -990,6 +996,7 @@ def main() -> None:
             device=device,
             max_new_tokens=args.max_new_tokens,
             temperature=args.temperature,
+            retrieval_gate=args.retrieval_gate,
             bf16=args.bf16,
             fp16=args.fp16,
         )

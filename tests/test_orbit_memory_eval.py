@@ -396,6 +396,54 @@ def test_bm25_stopword_filtering_and_starter_chat_examples(tmp_path: Path) -> No
         build_starter_chat_sft_examples(count=-1)
 
 
+def test_fast_memory_confidence_gate_rejects_misses_and_wrong_entities(
+    tmp_path: Path,
+) -> None:
+    chunks = [
+        Chunk(
+            chunk_id="fact_rg",
+            text="Registry fact: The archive code for Kordoria-RG0002 is 5294.",
+            source="hard_matched",
+        ),
+        Chunk(
+            chunk_id="fact_plain",
+            text="Orbit architecture uses conditional memory lookup.",
+            source="notes",
+        ),
+    ]
+    idx = FastMemoryIndex(
+        store_dir=tmp_path / "gate_store",
+        chunks=chunks,
+        chunk_token_ids=[[7, 8], [9, 10]],
+        mem_len=4,
+        build_store=False,
+    )
+    # Empty overlap without gate falls back to chunks[0]; with gate returns miss slot.
+    ungated_c, _ = idx.lookup(["completely unrelated question"])[0]
+    assert ungated_c.chunk_id == "fact_rg"
+    miss_c, miss_ids = idx.lookup(
+        ["completely unrelated question"], confidence_gate=True
+    )[0]
+    assert miss_c.chunk_id == "no_match" and miss_c.source == "miss"
+    assert miss_ids == [0, 0, 0, 0]
+
+    # Same-relation identifier mismatch must trigger miss rather than wrong-entity copy.
+    id_miss_c, id_miss_ids = idx.lookup(
+        ["What is the archive code for Nordoria-RA0005?"], confidence_gate=True
+    )[0]
+    assert id_miss_c.source == "miss" and id_miss_ids == [0, 0, 0, 0]
+
+    # Matching entity ID and non-ID topic queries still retrieve cleanly.
+    id_hit_c, id_hit_ids = idx.lookup(
+        ["What is the archive code for Kordoria-RG0002?"], confidence_gate=True
+    )[0]
+    assert id_hit_c.chunk_id == "fact_rg" and id_hit_ids == [7, 8, 0, 0]
+    topic_hit_c, topic_hit_ids = idx.lookup(
+        ["How does Orbit conditional memory work?"], confidence_gate=True
+    )[0]
+    assert topic_hit_c.chunk_id == "fact_plain" and topic_hit_ids == [9, 10, 0, 0]
+
+
 def test_rag_stress_eval_and_sft_pipeline_end_to_end(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
     from scripts.eval_orbit_memory import evaluate_orbit_memory_on_rag_stress
@@ -438,8 +486,10 @@ def test_rag_stress_eval_and_sft_pipeline_end_to_end(tmp_path: Path) -> None:
         n_paraphrase=3,
         n_abstention=3,
         max_new_tokens=3,
+        retrieval_gate=True,
     )
     assert rag_res["eval_only"] is True
+    assert rag_res["config"]["retrieval_gate"] is True
     assert rag_res["items_evaluated"] == 9
     assert set(rag_res["by_slice"].keys()) == {
         "matched_unseen",
@@ -447,6 +497,8 @@ def test_rag_stress_eval_and_sft_pipeline_end_to_end(tmp_path: Path) -> None:
         "missing_abstention",
     }
     absent_slice = rag_res["by_slice"]["missing_abstention"]
+    assert absent_slice["retrieval_misses"] == 3
+    assert absent_slice["retrieval_miss_pct"] == 100.0
     assert "distractor_hallucination_pct" in absent_slice
     assert 0.0 <= absent_slice["ci_low_pct"] <= absent_slice["ci_high_pct"] <= 100.0
     assert "retrieval_recall_at_1_pct" in rag_res["by_slice"]["matched_unseen"]
