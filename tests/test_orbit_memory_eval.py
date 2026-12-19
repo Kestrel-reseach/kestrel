@@ -14,9 +14,12 @@ from kestrel.orbit_memory import (
     _tokenize_bm25,
     build_hard_rag_suite,
     build_orbit_memory_model,
+    build_reasoning_eval_suite,
+    build_reasoning_examples,
     build_starter_chat_sft_examples,
     build_synthetic_fact_dataset,
     build_synthetic_sft_examples,
+    compute_loss_gated_halt_loss,
     encode_sft_pair,
     load_sft_records,
 )
@@ -563,3 +566,174 @@ def test_rag_stress_eval_and_sft_pipeline_end_to_end(tmp_path: Path) -> None:
             out_dir=tmp_path / "locked" / "sft",
             steps=1,
         )
+
+
+def test_reasoning_curriculum_and_eval_suite_are_deterministic_and_disjoint() -> None:
+    tr_a = build_reasoning_examples(seed=101, count=40, deep_fraction=0.5)
+    tr_b = build_reasoning_examples(seed=101, count=40, deep_fraction=0.5)
+    assert tr_a == tr_b
+    assert sum(1 for r in tr_a if r["difficulty"] == "shallow") == 20
+    assert sum(1 for r in tr_a if r["difficulty"] == "deep") == 20
+    assert all(r["prompt"] and r["response"].isdigit() for r in tr_a)
+
+    ev = build_reasoning_eval_suite(seed=202, n_shallow=12, n_deep=12)
+    assert len(ev) == 24
+    assert sum(1 for x in ev if x.difficulty == "shallow") == 12
+    assert sum(1 for x in ev if x.difficulty == "deep") == 12
+    assert all(x.expected_answer.isdigit() for x in ev)
+    # Eval-only wording avoids train-only nouns ("jar", "crate", "alpha").
+    ev_text = " ".join(x.question for x in ev)
+    assert (
+        " jar " not in ev_text and " crate " not in ev_text and "alpha" not in ev_text
+    )
+
+    with pytest.raises(ValueError, match="non-negative"):
+        build_reasoning_examples(count=-1)
+    with pytest.raises(ValueError, match="deep_fraction"):
+        build_reasoning_examples(count=4, deep_fraction=1.5)
+    with pytest.raises(ValueError, match="at least one item"):
+        build_reasoning_eval_suite(n_shallow=0, n_deep=0)
+
+
+def test_compute_loss_gated_halt_loss_rewards_future_improvement() -> None:
+    torch = pytest.importorskip("torch")
+    # Batch of 2 items, seq_len=3, 3 loops:
+    # - item 0 (hard): non-monotone drop L=[2.0, 2.0, 0.2] -> should CONTINUE at k=0 and k=1
+    # - item 1 (easy): flat L=[0.1, 0.099, 0.098] -> should HALT at k=0 and k=1
+    step_losses = torch.tensor(
+        [
+            [[2.0, 2.0, 2.0], [0.1, 0.1, 0.1]],
+            [[2.0, 2.0, 2.0], [0.099, 0.099, 0.099]],
+            [[0.2, 0.2, 0.2], [0.098, 0.098, 0.098]],
+        ],
+        dtype=torch.float32,
+    )
+    # Mask first 2 positions as prompt, last position as target.
+    valid_mask = torch.tensor([[False, False, True], [False, False, True]])
+    # Logits matching ground truth (negative => continue, positive => halt).
+    good_logits = [
+        torch.tensor([[[-3.0], [-3.0], [-3.0]], [[3.0], [3.0], [3.0]]]),
+        torch.tensor([[[-3.0], [-3.0], [-3.0]], [[3.0], [3.0], [3.0]]]),
+    ]
+    bad_logits = [-t for t in good_logits]
+
+    good_loss, mean_drop, cont_rate = compute_loss_gated_halt_loss(
+        good_logits,
+        step_losses,
+        valid_mask,
+        loss_eps=0.02,
+        continue_weight=1.0,
+        prompt_halt_weight=0.5,
+    )
+    bad_loss, _, _ = compute_loss_gated_halt_loss(
+        bad_logits,
+        step_losses,
+        valid_mask,
+        loss_eps=0.02,
+        continue_weight=1.0,
+        prompt_halt_weight=0.5,
+    )
+    assert torch.isfinite(good_loss)
+    assert float(good_loss.item()) < float(bad_loss.item())
+    assert abs(float(cont_rate.item()) - 0.5) < 1e-5
+    assert float(mean_drop.item()) > 0.5
+
+
+def test_loss_gated_model_compat_and_sft_reasoning_end_to_end(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from scripts.sft_orbit_memory import run_orbit_memory_sft
+
+    tok_path, vocab_size = _make_tiny_word_tokenizer(tmp_path)
+    cfg = OrbitConfig(
+        vocab=vocab_size,
+        d_model=16,
+        n_layers_total=5,
+        n_heads=2,
+        d_ff=32,
+        max_seq=48,
+        loop_count=3,
+    )
+    linear_model = build_orbit_memory_model(cfg, "Orbit_Memory", halt_mode="linear")
+    lg_model = build_orbit_memory_model(
+        cfg,
+        "Orbit_Memory",
+        halt_mode="loss_gated",
+        halt_loss_eps=0.01,
+        continue_weight=2.0,
+        prompt_halt_weight=0.5,
+        deep_loop_prob=0.5,
+    )
+    assert set(linear_model.state_dict().keys()) == set(lg_model.state_dict().keys())
+    lg_model.load_state_dict(linear_model.state_dict(), strict=True)
+
+    # Verify loss_gated forward populates finite halt_loss and trains halt_gate.
+    xs = torch.randint(0, vocab_size, (2, 10))
+    ys = torch.full((2, 10), -100, dtype=torch.long)
+    ys[:, -3:] = torch.randint(0, vocab_size, (2, 3))
+    mem = torch.randint(0, vocab_size, (2, 4))
+    lg_model.train()
+    logits, stats = lg_model(xs, mem_idx=mem, targets=ys)
+    assert logits.shape == (2, 10, vocab_size)
+    assert torch.isfinite(stats["halt_loss"])
+    assert float(stats["loop_reg"].item()) == 0.0
+    (logits.float().mean() + stats["halt_loss"]).backward()
+    assert lg_model.halt_gate.bias.grad is not None
+
+    lg_model.eval()
+    with torch.inference_mode():
+        _, ev_stats = lg_model(xs, mem_idx=mem)
+    assert ev_stats["eval_token_loops"].shape == (2, 10)
+
+    # End-to-end SFT with halt_mode='loss_gated' + reasoning curriculum + eval.
+    ckpt_path = tmp_path / "ckpt_lg_base.pt"
+    torch.save(
+        {
+            "step": 5,
+            "model": {k: v.clone() for k, v in linear_model.state_dict().items()},
+            "config": {
+                "variant": "Orbit_Memory",
+                "vocab": vocab_size,
+                "d_model": 16,
+                "d_ff": 32,
+                "n_layers": 5,
+                "loop_count": 3,
+                "seq_len": 48,
+            },
+        },
+        ckpt_path,
+    )
+    summary = run_orbit_memory_sft(
+        ckpt_path=ckpt_path,
+        bpe_tokenizer=tok_path,
+        out_dir=tmp_path / "sft_lg",
+        steps=4,
+        batch_size=2,
+        seq_len=40,
+        mem_len=6,
+        halt_mode="loss_gated",
+        halt_loss_eps=0.01,
+        halt_bce_weight=0.5,
+        continue_weight=2.0,
+        prompt_halt_weight=0.5,
+        deep_loop_prob=0.5,
+        synthetic_facts=0,
+        synthetic_abstentions=0,
+        reasoning_items=12,
+        eval_reasoning=True,
+        n_reasoning_eval=3,
+        log_every=2,
+    )
+    assert summary["config"]["halt_mode"] == "loss_gated"
+    assert summary["config"]["reasoning_items"] == 12
+    assert "halt_loss" in summary["history"][-1]
+    assert summary["reasoning_before"]["overall"]["items"] == 6
+    assert summary["reasoning_after"]["overall"]["items"] == 6
+    assert "deep_minus_shallow_loops" in summary["reasoning_after"]
+    assert "deep_minus_shallow_target_loops" in summary["reasoning_after"]
+    ov_r = summary["reasoning_after"]["overall"]
+    lo_r, hi_r = ov_r["wilson_ci_95_pct"]
+    assert 0.0 <= lo_r <= ov_r["accuracy_pct"] <= hi_r <= 100.0
+    assert summary["config"]["halt_norm"] is True
+
+    with pytest.raises(ValueError, match="halt_mode"):
+        build_orbit_memory_model(cfg, "Orbit_Memory", halt_mode="bogus")

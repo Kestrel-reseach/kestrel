@@ -33,9 +33,11 @@ for path in (WORKSPACE_ROOT / "kestrel-eval", REPO_ROOT):
 
 from kestrel.knowledge_store import Chunk  # noqa: E402
 from kestrel.orbit_memory import (  # noqa: E402
+    HALT_MODES,
     VARIANTS,
     FastMemoryIndex,
     SyntheticFact,
+    build_reasoning_examples,
     build_starter_chat_sft_examples,
     build_synthetic_sft_examples,
     encode_sft_pair,
@@ -47,6 +49,7 @@ from scripts.eval_orbit_memory import (  # noqa: E402
     _autocast_ctx,
     load_orbit_memory_checkpoint,
     score_loaded_model_on_rag_stress,
+    score_loaded_model_on_reasoning_suite,
 )
 from scripts.eval_orbit_probes import _sha256_file  # noqa: E402
 from scripts.run_phase1_validation import _git_rev, _private_dir  # noqa: E402
@@ -166,11 +169,19 @@ def run_orbit_memory_sft(
     grad_clip: float = 1.0,
     lambda_loop: float = 0.003,
     lambda_mem: float = 0.0008,
+    halt_mode: str = "linear",
+    halt_loss_eps: float = 0.02,
+    halt_bce_weight: float = 0.5,
+    continue_weight: float = 1.0,
+    prompt_halt_weight: float = 0.5,
+    deep_loop_prob: float = 0.5,
     prose_fraction: float = 0.0,
     hard_neg_fraction: float = 0.5,
     synthetic_facts: int = 400,
     synthetic_abstentions: int = 200,
     starter_chat_items: int = 0,
+    reasoning_items: int = 0,
+    reasoning_deep_fraction: float = 0.5,
     abstention_answer: str = "Unknown",
     retrieval_gate: bool = False,
     seed: int = 20260401,
@@ -189,6 +200,9 @@ def run_orbit_memory_sft(
     n_paraphrase_eval: int = 100,
     n_abstention_eval: int = 100,
     rag_seed: int = 20260301,
+    eval_reasoning: bool = False,
+    n_reasoning_eval: int = 100,
+    reasoning_seed: int = 20260701,
 ) -> dict[str, Any]:
     """Fine-tune an Orbit-Memory checkpoint with prompt-masked RAG + chat SFT."""
     import torch
@@ -215,11 +229,33 @@ def run_orbit_memory_sft(
         raise ValueError(f"grad_clip must be >= 0, got {grad_clip}")
     if starter_chat_items < 0:
         raise ValueError(f"starter_chat_items must be >= 0, got {starter_chat_items}")
+    if reasoning_items < 0:
+        raise ValueError(f"reasoning_items must be >= 0, got {reasoning_items}")
+    if not (0.0 <= reasoning_deep_fraction <= 1.0):
+        raise ValueError(
+            f"reasoning_deep_fraction must be in [0, 1], got {reasoning_deep_fraction}"
+        )
+    if halt_mode not in HALT_MODES:
+        raise ValueError(f"Unknown halt_mode {halt_mode!r}; expected {HALT_MODES}")
+    if halt_loss_eps < 0.0:
+        raise ValueError(f"halt_loss_eps must be >= 0, got {halt_loss_eps}")
+    if halt_bce_weight < 0.0:
+        raise ValueError(f"halt_bce_weight must be >= 0, got {halt_bce_weight}")
+    if continue_weight <= 0.0:
+        raise ValueError(f"continue_weight must be > 0, got {continue_weight}")
+    if prompt_halt_weight < 0.0:
+        raise ValueError(f"prompt_halt_weight must be >= 0, got {prompt_halt_weight}")
+    if not (0.0 <= deep_loop_prob <= 1.0):
+        raise ValueError(f"deep_loop_prob must be in [0, 1], got {deep_loop_prob}")
     if prose_fraction > 0.0 and corpus_path is None:
         raise ValueError("--corpus is required when --prose-fraction > 0")
     if (
         sft_jsonl is None
-        and synthetic_facts + synthetic_abstentions + starter_chat_items == 0
+        and synthetic_facts
+        + synthetic_abstentions
+        + starter_chat_items
+        + reasoning_items
+        == 0
     ):
         raise ValueError("Provide --sft-jsonl or positive synthetic SFT counts")
 
@@ -238,6 +274,12 @@ def run_orbit_memory_sft(
             use_checkpoint=grad_checkpoint,
         )
     )
+    model.halt_mode = halt_mode
+    model.halt_norm = halt_mode == "loss_gated"
+    model.halt_loss_eps = halt_loss_eps
+    model.continue_weight = continue_weight
+    model.prompt_halt_weight = prompt_halt_weight
+    model.deep_loop_prob = deep_loop_prob
 
     train_seq_len = cfg.max_seq if seq_len is None else int(seq_len)
     if train_seq_len < 8 or train_seq_len > cfg.max_seq:
@@ -266,6 +308,15 @@ def run_orbit_memory_sft(
     if starter_chat_items > 0:
         examples.extend(
             build_starter_chat_sft_examples(seed=seed + 17, count=starter_chat_items)
+        )
+
+    if reasoning_items > 0:
+        examples.extend(
+            build_reasoning_examples(
+                seed=seed + 31,
+                count=reasoning_items,
+                deep_fraction=reasoning_deep_fraction,
+            )
         )
 
     custom_records: list[dict[str, str]] = []
@@ -318,6 +369,23 @@ def run_orbit_memory_sft(
             bf16=bf16,
             fp16=fp16,
             limit=rag_eval_limit,
+        )
+
+    reasoning_before: dict[str, Any] | None = None
+    if eval_reasoning:
+        reasoning_before = score_loaded_model_on_reasoning_suite(
+            model=model,
+            tokenizer=bpe,
+            cfg=cfg,
+            variant=eff_variant,
+            device=device,
+            mem_len=mem_len,
+            n_shallow=n_reasoning_eval,
+            n_deep=n_reasoning_eval,
+            reasoning_seed=reasoning_seed,
+            retrieval_gate=retrieval_gate,
+            bf16=bf16,
+            fp16=fp16,
         )
 
     use_fp16 = bool(fp16 and has_cuda)
@@ -388,15 +456,15 @@ def run_orbit_memory_sft(
         mem_t = torch.tensor(mem_ids, dtype=torch.long, device=device)
 
         with autocast_ctx:
-            logits, stats = model(xs_t, mem_idx=mem_t)
+            logits, stats = model(xs_t, mem_idx=mem_t, targets=ys_t)
             ce_loss = F.cross_entropy(
                 logits.reshape(-1, cfg.vocab), ys_t.reshape(-1), ignore_index=-100
             )
-            loss = (
-                ce_loss
-                + lambda_loop * stats["loop_reg"]
-                + lambda_mem * stats["mem_reg"]
-            )
+            loss = ce_loss + lambda_mem * stats["mem_reg"]
+            if halt_mode == "loss_gated":
+                loss = loss + halt_bce_weight * stats["halt_loss"]
+            else:
+                loss = loss + lambda_loop * stats["loop_reg"]
 
         if not math_is_finite(float(loss.item())):
             raise RuntimeError(f"SFT diverged at step {step}: loss={loss.item()}")
@@ -424,6 +492,10 @@ def run_orbit_memory_sft(
                 "mem_gate": round(float(stats["mean_mem_gate"].item()), 4),
                 "elapsed_sec": round(time.perf_counter() - t0, 2),
             }
+            if halt_mode == "loss_gated":
+                row["halt_loss"] = round(float(stats["halt_loss"].item()), 4)
+                row["step_drop"] = round(float(stats["mean_step_loss_drop"].item()), 4)
+                row["cont_rate"] = round(float(stats["halt_continue_rate"].item()), 4)
             history.append(row)
             print(row, flush=True)
 
@@ -453,6 +525,23 @@ def run_orbit_memory_sft(
             limit=rag_eval_limit,
         )
 
+    reasoning_after: dict[str, Any] | None = None
+    if eval_reasoning:
+        reasoning_after = score_loaded_model_on_reasoning_suite(
+            model=model,
+            tokenizer=bpe,
+            cfg=cfg,
+            variant=eff_variant,
+            device=device,
+            mem_len=mem_len,
+            n_shallow=n_reasoning_eval,
+            n_deep=n_reasoning_eval,
+            reasoning_seed=reasoning_seed,
+            retrieval_gate=retrieval_gate,
+            bf16=bf16,
+            fp16=fp16,
+        )
+
     config_payload = {
         "variant": eff_variant,
         "vocab": cfg.vocab,
@@ -472,11 +561,20 @@ def run_orbit_memory_sft(
         "grad_clip": grad_clip,
         "lambda_loop": lambda_loop,
         "lambda_mem": lambda_mem,
+        "halt_mode": halt_mode,
+        "halt_norm": bool(model.halt_norm),
+        "halt_loss_eps": halt_loss_eps,
+        "halt_bce_weight": halt_bce_weight,
+        "continue_weight": continue_weight,
+        "prompt_halt_weight": prompt_halt_weight,
+        "deep_loop_prob": deep_loop_prob,
         "prose_fraction": prose_fraction,
         "hard_neg_fraction": hard_neg_fraction,
         "synthetic_facts": synthetic_facts,
         "synthetic_abstentions": synthetic_abstentions,
         "starter_chat_items": starter_chat_items,
+        "reasoning_items": reasoning_items,
+        "reasoning_deep_fraction": reasoning_deep_fraction,
         "custom_jsonl_records": len(custom_records),
         "abstention_answer": abstention_answer,
         "retrieval_gate": retrieval_gate,
@@ -528,6 +626,8 @@ def run_orbit_memory_sft(
         "history": history,
         "rag_stress_before": rag_before,
         "rag_stress_after": rag_after,
+        "reasoning_before": reasoning_before,
+        "reasoning_after": reasoning_after,
     }
     summary_path = out_dir / "sft_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -552,11 +652,19 @@ def main() -> None:
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--lambda-loop", type=float, default=0.003)
     parser.add_argument("--lambda-mem", type=float, default=0.0008)
+    parser.add_argument("--halt-mode", default="linear", choices=HALT_MODES)
+    parser.add_argument("--halt-loss-eps", type=float, default=0.02)
+    parser.add_argument("--halt-bce-weight", type=float, default=0.5)
+    parser.add_argument("--continue-weight", type=float, default=1.0)
+    parser.add_argument("--prompt-halt-weight", type=float, default=0.5)
+    parser.add_argument("--deep-loop-prob", type=float, default=0.5)
     parser.add_argument("--prose-fraction", type=float, default=0.0)
     parser.add_argument("--hard-neg-fraction", type=float, default=0.5)
     parser.add_argument("--synthetic-facts", type=int, default=400)
     parser.add_argument("--synthetic-abstentions", type=int, default=200)
     parser.add_argument("--starter-chat-items", type=int, default=0)
+    parser.add_argument("--reasoning-items", type=int, default=0)
+    parser.add_argument("--reasoning-deep-fraction", type=float, default=0.5)
     parser.add_argument("--abstention-answer", default="Unknown")
     parser.add_argument("--retrieval-gate", action="store_true")
     parser.add_argument("--seed", type=int, default=20260401)
@@ -575,6 +683,9 @@ def main() -> None:
     parser.add_argument("--n-paraphrase-eval", type=int, default=100)
     parser.add_argument("--n-abstention-eval", type=int, default=100)
     parser.add_argument("--rag-seed", type=int, default=20260301)
+    parser.add_argument("--eval-reasoning", action="store_true")
+    parser.add_argument("--n-reasoning-eval", type=int, default=100)
+    parser.add_argument("--reasoning-seed", type=int, default=20260701)
     args = parser.parse_args()
 
     out_dir = args.out_dir or (_private_dir() / "orbit_memory_sft")
@@ -595,11 +706,19 @@ def main() -> None:
         grad_clip=args.grad_clip,
         lambda_loop=args.lambda_loop,
         lambda_mem=args.lambda_mem,
+        halt_mode=args.halt_mode,
+        halt_loss_eps=args.halt_loss_eps,
+        halt_bce_weight=args.halt_bce_weight,
+        continue_weight=args.continue_weight,
+        prompt_halt_weight=args.prompt_halt_weight,
+        deep_loop_prob=args.deep_loop_prob,
         prose_fraction=args.prose_fraction,
         hard_neg_fraction=args.hard_neg_fraction,
         synthetic_facts=args.synthetic_facts,
         synthetic_abstentions=args.synthetic_abstentions,
         starter_chat_items=args.starter_chat_items,
+        reasoning_items=args.reasoning_items,
+        reasoning_deep_fraction=args.reasoning_deep_fraction,
         abstention_answer=args.abstention_answer,
         retrieval_gate=args.retrieval_gate,
         seed=args.seed,
@@ -618,6 +737,9 @@ def main() -> None:
         n_paraphrase_eval=args.n_paraphrase_eval,
         n_abstention_eval=args.n_abstention_eval,
         rag_seed=args.rag_seed,
+        eval_reasoning=args.eval_reasoning,
+        n_reasoning_eval=args.n_reasoning_eval,
+        reasoning_seed=args.reasoning_seed,
     )
     print(f"Wrote {summary['outputs']['ckpt_sft']}")
     print(
