@@ -32,6 +32,7 @@ from kestrel.orbit_core import OrbitConfig, b1_plain_layers, block_params
 from kestrel.orbit_probes import assert_not_locked_path, encode_probe_pair
 
 VARIANTS = ("O2", "B1_retrieval", "Orbit_Memory")
+HALT_MODES = ("linear", "loss_gated")
 
 _SYLLABLES_A = (
     "Vel",
@@ -499,6 +500,83 @@ def variant_memory_accounting(cfg: OrbitConfig, variant: str) -> dict[str, Any]:
     }
 
 
+def compute_loss_gated_halt_loss(
+    halt_logits: list[Any],
+    step_losses: Any,
+    valid_mask: Any,
+    *,
+    loss_eps: float = 0.02,
+    continue_weight: float = 1.0,
+    prompt_halt_weight: float = 0.0,
+) -> tuple[Any, Any, Any]:
+    """Compute BCE supervision for ACT halt logits from future per-loop loss drops.
+
+    At loop ``k < K - 1``, ``delta_k = L_k - min_{j > k} L_j``. When
+    ``delta_k <= loss_eps``, further looping stops lowering token CE loss so the
+    halting target is ``1`` (halt); otherwise it is ``0`` (continue).
+
+    Returns ``(halt_bce_loss, mean_step_loss_drop, continue_rate)``.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    n_steps = int(step_losses.shape[0])
+    if n_steps <= 1 or len(halt_logits) < n_steps - 1:
+        zero = step_losses.new_tensor(0.0)
+        return zero, zero, zero
+
+    valid_f = valid_mask.to(torch.float32)
+    prompt_mask = (~valid_mask).to(torch.float32)
+    has_valid_ex = valid_mask.any(dim=1, keepdim=True)
+    valid_denom_ex = valid_f.sum(dim=1, keepdim=True).clamp_min(1.0)
+
+    total_bce = step_losses.new_tensor(0.0)
+    total_delta = step_losses.new_tensor(0.0)
+    total_cont = step_losses.new_tensor(0.0)
+    total_weight = step_losses.new_tensor(0.0)
+    valid_count = step_losses.new_tensor(0.0)
+    n_pairs = n_steps - 1
+
+    for step in range(n_pairs):
+        logits_s = halt_logits[step].squeeze(-1).float()
+        future_min = step_losses[step + 1 :].min(dim=0).values
+        delta = (step_losses[step] - future_min).detach()
+        y_halt = (delta <= loss_eps).to(torch.float32)
+
+        bce_tok = F.binary_cross_entropy_with_logits(logits_s, y_halt, reduction="none")
+        class_w = torch.where(
+            y_halt < 0.5,
+            torch.full_like(y_halt, float(continue_weight)),
+            torch.ones_like(y_halt),
+        )
+        tok_w = valid_f * class_w
+        total_bce = total_bce + (bce_tok * tok_w).sum()
+        total_weight = total_weight + tok_w.sum()
+        total_delta = total_delta + (delta * valid_f).sum()
+        total_cont = total_cont + ((1.0 - y_halt) * valid_f).sum()
+        valid_count = valid_count + valid_f.sum()
+
+        if prompt_halt_weight > 0.0 and bool(has_valid_ex.any()):
+            ex_delta = (delta * valid_f).sum(dim=1, keepdim=True) / valid_denom_ex
+            y_prompt = (ex_delta <= loss_eps).to(torch.float32).expand_as(logits_s)
+            bce_p = F.binary_cross_entropy_with_logits(
+                logits_s, y_prompt, reduction="none"
+            )
+            p_class_w = torch.where(
+                y_prompt < 0.5,
+                torch.full_like(y_prompt, float(continue_weight)),
+                torch.ones_like(y_prompt),
+            )
+            p_w = prompt_mask * has_valid_ex.to(torch.float32) * p_class_w
+            total_bce = total_bce + float(prompt_halt_weight) * (bce_p * p_w).sum()
+            total_weight = total_weight + float(prompt_halt_weight) * p_w.sum()
+
+    halt_loss = total_bce / total_weight.clamp_min(1.0)
+    mean_drop = total_delta / valid_count.clamp_min(1.0)
+    cont_rate = total_cont / valid_count.clamp_min(1.0)
+    return halt_loss, mean_drop, cont_rate
+
+
 def build_orbit_memory_model(
     cfg: OrbitConfig,
     variant: str,
@@ -506,13 +584,30 @@ def build_orbit_memory_model(
     halt_threshold: float = 0.90,
     mem_threshold: float = 0.50,
     use_checkpoint: bool = False,
+    halt_mode: str = "linear",
+    halt_norm: bool | None = None,
+    halt_loss_eps: float = 0.02,
+    continue_weight: float = 1.0,
+    prompt_halt_weight: float = 0.0,
+    deep_loop_prob: float = 0.5,
 ) -> Any:
     """Construct one of the 3 Phase 2 models (O2, B1_retrieval, Orbit_Memory)."""
     if variant not in VARIANTS:
         raise ValueError(f"Unknown Phase 2 variant {variant!r}; expected {VARIANTS}")
+    if halt_mode not in HALT_MODES:
+        raise ValueError(f"Unknown halt_mode {halt_mode!r}; expected {HALT_MODES}")
+    if halt_loss_eps < 0.0:
+        raise ValueError(f"halt_loss_eps must be >= 0, got {halt_loss_eps}")
+    if continue_weight <= 0.0:
+        raise ValueError(f"continue_weight must be > 0, got {continue_weight}")
+    if prompt_halt_weight < 0.0:
+        raise ValueError(f"prompt_halt_weight must be >= 0, got {prompt_halt_weight}")
+    if not (0.0 <= deep_loop_prob <= 1.0):
+        raise ValueError(f"deep_loop_prob must be in [0, 1], got {deep_loop_prob}")
 
     import torch
     import torch.nn as nn
+    import torch.nn.functional as F
     from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
     class CausalSelfAttnBlock(nn.Module):
@@ -568,6 +663,14 @@ def build_orbit_memory_model(
             self.halt_threshold = halt_threshold
             self.mem_threshold = mem_threshold
             self.use_checkpoint = use_checkpoint
+            self.halt_mode = halt_mode
+            self.halt_norm = (
+                (halt_mode == "loss_gated") if halt_norm is None else bool(halt_norm)
+            )
+            self.halt_loss_eps = halt_loss_eps
+            self.continue_weight = continue_weight
+            self.prompt_halt_weight = prompt_halt_weight
+            self.deep_loop_prob = deep_loop_prob
             self.embed = nn.Embedding(cfg.vocab, cfg.d_model)
             self.pos = nn.Embedding(cfg.max_seq, cfg.d_model)
             nn.init.normal_(self.embed.weight, std=0.02)
@@ -607,10 +710,27 @@ def build_orbit_memory_model(
                 return grad_checkpoint(block, x, use_reentrant=False)
             return block(x)
 
+        def _halt_logits(
+            self, x_state: torch.Tensor, *, detach_input: bool = False
+        ) -> torch.Tensor:
+            h = x_state.detach() if detach_input else x_state
+            if self.halt_norm:
+                hf = h.float()
+                hf = hf * torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                h = hf.to(self.halt_gate.weight.dtype)
+            return self.halt_gate(h).float()
+
+        def _run_coda_logits(self, x_state: torch.Tensor) -> torch.Tensor:
+            h = x_state
+            for block in self.coda:
+                h = block(h)
+            return self.head(self.ln_f(h))
+
         def forward(
             self,
             idx: torch.Tensor,
             mem_idx: torch.Tensor | None = None,
+            targets: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, dict[str, Any]]:
             pos_ids = torch.arange(idx.shape[1], device=idx.device)
             x = self.embed(idx) + self.pos(pos_ids)[None, :, :]
@@ -630,6 +750,9 @@ def build_orbit_memory_model(
                 stats["mean_mem_gate"] = x.new_tensor(1.0)
                 stats["loop_reg"] = x.new_tensor(0.0)
                 stats["mem_reg"] = x.new_tensor(0.0)
+                stats["halt_loss"] = x.new_tensor(0.0)
+                stats["mean_step_loss_drop"] = x.new_tensor(0.0)
+                stats["halt_continue_rate"] = x.new_tensor(0.0)
                 stats["eval_executed_loops"] = 0.0
                 stats["eval_mem_rate"] = 1.0
                 return logits, stats
@@ -653,6 +776,9 @@ def build_orbit_memory_model(
                 stats["mean_mem_gate"] = x.new_tensor(0.0)
                 stats["loop_reg"] = x.new_tensor(0.0)
                 stats["mem_reg"] = x.new_tensor(0.0)
+                stats["halt_loss"] = x.new_tensor(0.0)
+                stats["mean_step_loss_drop"] = x.new_tensor(0.0)
+                stats["halt_continue_rate"] = x.new_tensor(0.0)
                 stats["eval_executed_loops"] = float(loops)
                 stats["eval_mem_rate"] = 0.0
                 return logits, stats
@@ -664,6 +790,7 @@ def build_orbit_memory_model(
             batch_sz, seq_len, _ = x.shape
 
             if self.training:
+                use_loss_gated = self.halt_mode == "loss_gated" and targets is not None
                 cum_halt = torch.zeros(
                     (batch_sz, seq_len, 1), device=x.device, dtype=torch.float32
                 )
@@ -680,6 +807,9 @@ def build_orbit_memory_model(
                 mem_gate_sum = torch.zeros(
                     (batch_sz, seq_len, 1), device=x.device, dtype=torch.float32
                 )
+                step_states: list[torch.Tensor] = []
+                halt_logits_all: list[torch.Tensor] = []
+                step_losses_all: list[torch.Tensor] = []
                 cur = x
                 for step in range(cfg.loop_count):
                     still_running = remainders > 1e-6
@@ -687,7 +817,13 @@ def build_orbit_memory_model(
                     cur = self._run_block(self.core, cur + injected.to(cur.dtype))
                     g_mem = torch.sigmoid(self.mem_gate(cur).float())
                     cur = cur + g_mem.to(cur.dtype) * self.mem_attn(cur, mem_emb)
-                    p_halt = torch.sigmoid(self.halt_gate(cur).float())
+                    if use_loss_gated:
+                        h_logit = self._halt_logits(cur, detach_input=True)
+                        p_halt = torch.sigmoid(h_logit)
+                        halt_logits_all.append(h_logit)
+                        step_states.append(cur)
+                    else:
+                        p_halt = torch.sigmoid(self._halt_logits(cur))
                     is_last = step == cfg.loop_count - 1
                     halting_now = still_running & (
                         (cum_halt + p_halt) >= self.halt_threshold
@@ -698,16 +834,39 @@ def build_orbit_memory_model(
                         w = torch.where(halting_now, remainders, p_halt * run_f)
                     cum_halt = cum_halt + w
                     remainders = (remainders - w).clamp_min(0.0)
-                    out_acc = out_acc + w * cur.float()
+                    mix_w = w.detach() if use_loss_gated else w
+                    out_acc = out_acc + mix_w * cur.float()
                     expected_loops = expected_loops + float(step + 1) * w
                     active_steps = active_steps + run_f
                     mem_gate_sum = mem_gate_sum + g_mem * run_f
-                x = out_acc.to(x.dtype)
+
+                if use_loss_gated:
+                    if (
+                        self.deep_loop_prob > 0.0
+                        and float(torch.rand(1).item()) < self.deep_loop_prob
+                    ):
+                        rand_step = int(torch.randint(0, cfg.loop_count, (1,)).item())
+                        x = step_states[rand_step]
+                        stats["used_deep_loop_sample"] = 1.0
+                    else:
+                        x = out_acc.to(x.dtype)
+                        stats["used_deep_loop_sample"] = 0.0
+                    stats["loop_reg"] = x.new_tensor(0.0)
+                    stats["halt_loss"] = x.new_tensor(0.0)
+                    stats["mean_step_loss_drop"] = x.new_tensor(0.0)
+                    stats["halt_continue_rate"] = x.new_tensor(0.0)
+                else:
+                    x = out_acc.to(x.dtype)
+                    mean_loops_tmp = expected_loops.mean()
+                    stats["loop_reg"] = mean_loops_tmp / float(cfg.loop_count)
+                    stats["halt_loss"] = x.new_tensor(0.0)
+                    stats["mean_step_loss_drop"] = x.new_tensor(0.0)
+                    stats["halt_continue_rate"] = x.new_tensor(0.0)
+
                 mean_loops = expected_loops.mean()
                 mean_mem_gate = (mem_gate_sum / active_steps.clamp_min(1.0)).mean()
                 stats["mean_loops"] = mean_loops
                 stats["mean_mem_gate"] = mean_mem_gate
-                stats["loop_reg"] = mean_loops / float(cfg.loop_count)
                 stats["mem_reg"] = mean_mem_gate
                 stats["eval_executed_loops"] = float(mean_loops.item())
                 stats["eval_mem_rate"] = float(mean_mem_gate.item())
@@ -741,7 +900,7 @@ def build_orbit_memory_model(
                             + (g_mem * use_mem.to(torch.float32)).to(cur.dtype)
                             * mem_delta
                         )
-                    p_halt = torch.sigmoid(self.halt_gate(cur).float())
+                    p_halt = torch.sigmoid(self._halt_logits(cur))
                     is_last = step == cfg.loop_count - 1
                     halting_now = still_running & (
                         (cum_halt + p_halt) >= self.halt_threshold
@@ -763,12 +922,47 @@ def build_orbit_memory_model(
                 stats["mean_mem_gate"] = x.new_tensor(mem_rate)
                 stats["loop_reg"] = x.new_tensor(0.0)
                 stats["mem_reg"] = x.new_tensor(0.0)
+                stats["halt_loss"] = x.new_tensor(0.0)
+                stats["mean_step_loss_drop"] = x.new_tensor(0.0)
+                stats["halt_continue_rate"] = x.new_tensor(0.0)
                 stats["eval_executed_loops"] = mean_exec
                 stats["eval_mem_rate"] = mem_rate
+                stats["eval_token_loops"] = token_loops.squeeze(-1).detach()
 
             for block in self.coda:
                 x = self._run_block(block, x)
             logits = self.head(self.ln_f(x))
+            if (
+                self.variant == "Orbit_Memory"
+                and self.training
+                and self.halt_mode == "loss_gated"
+                and targets is not None
+            ):
+                # Score per-loop intermediate CE after checkpointed forward so
+                # no_grad() calls on self.coda never perturb autocast/checkpoint metadata.
+                with torch.no_grad():
+                    for s_state in step_states:
+                        s_logits = self._run_coda_logits(s_state.detach())
+                        s_loss = F.cross_entropy(
+                            s_logits.float().reshape(-1, cfg.vocab),
+                            targets.reshape(-1),
+                            ignore_index=-100,
+                            reduction="none",
+                        ).reshape(batch_sz, seq_len)
+                        step_losses_all.append(s_loss)
+                valid_mask = targets != -100
+                stacked_losses = torch.stack(step_losses_all, dim=0)
+                halt_loss, mean_drop, cont_rate = compute_loss_gated_halt_loss(
+                    halt_logits_all,
+                    stacked_losses,
+                    valid_mask,
+                    loss_eps=self.halt_loss_eps,
+                    continue_weight=self.continue_weight,
+                    prompt_halt_weight=self.prompt_halt_weight,
+                )
+                stats["halt_loss"] = halt_loss
+                stats["mean_step_loss_drop"] = mean_drop
+                stats["halt_continue_rate"] = cont_rate
             return logits, stats
 
     return OrbitMemoryLM()
@@ -1162,3 +1356,219 @@ def encode_sft_pair(
         xs = xs + [pad_id] * pad_count
         ys = ys + [-100] * pad_count
     return xs, ys
+
+
+@dataclass(frozen=True)
+class ReasoningItem:
+    """One synthetic non-probe multi-step reasoning or arithmetic item."""
+
+    item_id: str
+    difficulty: str  # "shallow" | "deep"
+    task_type: str
+    question: str
+    expected_answer: str
+
+
+def _make_reasoning_item(
+    *,
+    item_id: str,
+    difficulty: str,
+    task_idx: int,
+    rng: random.Random,
+    eval_split: bool,
+) -> ReasoningItem:
+    """Generate a single synthetic reasoning item disjoint from Suite v3 probes."""
+    if difficulty == "shallow":
+        if task_idx == 0:
+            # Simple 1-step arithmetic (addition, subtraction, small multiply).
+            op = rng.choice(("+", "-", "*"))
+            if op == "+":
+                a, b = rng.randint(1, 25), rng.randint(1, 25)
+                ans = a + b
+                q = rng.choice((f"Compute {a} + {b}.", f"Find the sum of {a} and {b}."))
+            elif op == "-":
+                b = rng.randint(1, 20)
+                a = b + rng.randint(0, 25)
+                ans = a - b
+                q = rng.choice((f"Compute {a} - {b}.", f"What is {a} minus {b}?"))
+            else:
+                a, b = rng.randint(2, 9), rng.randint(2, 9)
+                ans = a * b
+                q = rng.choice((f"Compute {a} * {b}.", f"Calculate {a} times {b}."))
+            return ReasoningItem(item_id, difficulty, "arith_1step", q, str(ans))
+        if task_idx == 1:
+            # 2-step sequential state update.
+            start = rng.randint(5, 25)
+            d1 = rng.randint(2, 9)
+            d2 = rng.randint(1, min(start + d1, 9))
+            ans = start + d1 - d2
+            subject = "jar" if not eval_split else "basket"
+            item_word = "coins" if not eval_split else "marbles"
+            q = f"A {subject} has {start} {item_word}. Add {d1}, then remove {d2}. Total:"
+            return ReasoningItem(item_id, difficulty, "state_2step", q, str(ans))
+        # Short list max or even count (3–4 numbers).
+        nums = [rng.randint(1, 30) for _ in range(rng.choice((3, 4)))]
+        nums_str = ", ".join(str(v) for v in nums)
+        if rng.random() < 0.5:
+            ans = max(nums)
+            q = f"Which number is largest: {nums_str}?"
+            return ReasoningItem(item_id, difficulty, "list_max_short", q, str(ans))
+        ans = sum(1 for v in nums if v % 2 == 0)
+        q = f"Count the even numbers in: {nums_str}."
+        return ReasoningItem(item_id, difficulty, "list_even_short", q, str(ans))
+
+    # Deep multi-step tasks (3–5 sequential operations, carry arithmetic, composition).
+    if task_idx == 0:
+        n_steps = rng.choice((3, 4, 5))
+        cur = rng.randint(12, 48)
+        start_val = cur
+        ops_text: list[str] = []
+        for _ in range(n_steps):
+            if cur >= 4 and rng.random() >= 0.55:
+                val = rng.randint(3, min(cur, 18))
+                cur -= val
+                ops_text.append(f"subtract {val}")
+            else:
+                val = rng.randint(4, 24)
+                cur += val
+                ops_text.append(f"add {val}")
+        chain = ", then ".join(ops_text)
+        q = f"Start with {start_val}, {chain}. Result:"
+        return ReasoningItem(item_id, difficulty, "arith_chain", q, str(cur))
+    if task_idx == 1:
+        # Multi-step word-state tracking (4 steps).
+        start = rng.randint(10, 35)
+        cur = start
+        steps_txt: list[str] = []
+        up_w, dn_w, noun = (
+            ("pack", "ship", "crate") if not eval_split else ("load", "unload", "cart")
+        )
+        for _ in range(4):
+            if cur >= 3 and rng.random() >= 0.55:
+                v = rng.randint(2, min(cur, 12))
+                cur -= v
+                steps_txt.append(f"{dn_w} {v}")
+            else:
+                v = rng.randint(3, 16)
+                cur += v
+                steps_txt.append(f"{up_w} {v}")
+        q = f"A {noun} starts with {start} units; " + ", ".join(steps_txt) + ". Final:"
+        return ReasoningItem(item_id, difficulty, "state_4step", q, str(cur))
+    if task_idx == 2:
+        # 2-digit carry addition / borrow subtraction or 3-term expression.
+        mode = rng.randint(0, 2)
+        if mode == 0:
+            a, b = rng.randint(15, 95), rng.randint(15, 95)
+            q = f"Compute {a} + {b}."
+            return ReasoningItem(item_id, difficulty, "arith_carry", q, str(a + b))
+        if mode == 1:
+            b = rng.randint(14, 79)
+            a = b + rng.randint(11, 89)
+            q = f"Compute {a} - {b}."
+            return ReasoningItem(item_id, difficulty, "arith_borrow", q, str(a - b))
+        a, b, c = rng.randint(3, 12), rng.randint(2, 9), rng.randint(1, 25)
+        q = f"Evaluate ({a} * {b}) + {c}."
+        return ReasoningItem(item_id, difficulty, "arith_nested", q, str(a * b + c))
+    # 3-step named-value composition (distinct wording from probes).
+    x = rng.randint(5, 30)
+    a = rng.randint(2, 18)
+    b = rng.randint(1, min(x + a - 1, 14))
+    c = rng.randint(2, 15)
+    ans = (x + a) - b + c
+    names = (
+        ("alpha", "beta", "gamma", "delta")
+        if not eval_split
+        else ("north", "east", "south", "west")
+    )
+    q = (
+        f"If {names[0]} is {x}, {names[1]} is {names[0]} + {a}, "
+        f"{names[2]} is {names[1]} - {b}, and {names[3]} is {names[2]} + {c}, "
+        f"what is {names[3]}?"
+    )
+    return ReasoningItem(item_id, difficulty, "word_compose", q, str(ans))
+
+
+def build_reasoning_examples(
+    *,
+    seed: int = 20260601,
+    count: int = 600,
+    deep_fraction: float = 0.5,
+) -> list[dict[str, str]]:
+    """Build deterministic non-probe SFT reasoning/arithmetic examples."""
+    if count < 0:
+        raise ValueError(f"count must be non-negative, got {count}")
+    if not (0.0 <= deep_fraction <= 1.0):
+        raise ValueError(f"deep_fraction must be in [0, 1], got {deep_fraction}")
+    if count == 0:
+        return []
+    rng = random.Random(seed)
+    n_deep = int(round(count * deep_fraction))
+    n_shallow = count - n_deep
+    items: list[ReasoningItem] = []
+    for idx in range(n_shallow):
+        items.append(
+            _make_reasoning_item(
+                item_id=f"rs_tr_s_{idx:04d}",
+                difficulty="shallow",
+                task_idx=idx % 3,
+                rng=rng,
+                eval_split=False,
+            )
+        )
+    for idx in range(n_deep):
+        items.append(
+            _make_reasoning_item(
+                item_id=f"rs_tr_d_{idx:04d}",
+                difficulty="deep",
+                task_idx=idx % 4,
+                rng=rng,
+                eval_split=False,
+            )
+        )
+    rng.shuffle(items)
+    return [
+        {
+            "prompt": item.question,
+            "response": item.expected_answer,
+            "difficulty": item.difficulty,
+            "task_type": item.task_type,
+            "source": f"synthetic_reasoning_{item.difficulty}",
+        }
+        for item in items
+    ]
+
+
+def build_reasoning_eval_suite(
+    *,
+    seed: int = 20260701,
+    n_shallow: int = 100,
+    n_deep: int = 100,
+) -> list[ReasoningItem]:
+    """Build a held-out shallow-vs-deep reasoning eval suite (eval-only wording)."""
+    if n_shallow < 0 or n_deep < 0:
+        raise ValueError("Slice counts must be non-negative")
+    if n_shallow + n_deep == 0:
+        raise ValueError("Reasoning eval suite requires at least one item")
+    rng = random.Random(seed)
+    items: list[ReasoningItem] = []
+    for idx in range(n_shallow):
+        items.append(
+            _make_reasoning_item(
+                item_id=f"rs_ev_s_{idx:04d}",
+                difficulty="shallow",
+                task_idx=idx % 3,
+                rng=rng,
+                eval_split=True,
+            )
+        )
+    for idx in range(n_deep):
+        items.append(
+            _make_reasoning_item(
+                item_id=f"rs_ev_d_{idx:04d}",
+                difficulty="deep",
+                task_idx=idx % 4,
+                rng=rng,
+                eval_split=True,
+            )
+        )
+    return items

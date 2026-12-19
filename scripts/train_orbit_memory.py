@@ -34,6 +34,7 @@ for path in (WORKSPACE_ROOT / "kestrel-eval", REPO_ROOT):
 from kestrel.knowledge_store import Chunk  # noqa: E402
 from kestrel.orbit_core import OrbitConfig  # noqa: E402
 from kestrel.orbit_memory import (  # noqa: E402
+    HALT_MODES,
     VARIANTS,
     FastMemoryIndex,
     SyntheticFact,
@@ -382,6 +383,11 @@ def run_orbit_memory_experiment(
     eval_seen_limit: int = 200,
     lambda_loop: float = 0.003,
     lambda_mem: float = 0.0008,
+    halt_mode: str = "linear",
+    halt_loss_eps: float = 0.02,
+    halt_bce_weight: float = 0.5,
+    continue_weight: float = 1.0,
+    deep_loop_prob: float = 0.5,
     gate_warmup_steps: int | None = None,
     bf16: bool = False,
     fp16: bool = False,
@@ -406,6 +412,8 @@ def run_orbit_memory_experiment(
 
     if variant not in VARIANTS:
         raise ValueError(f"Unknown variant {variant!r}; expected {VARIANTS}")
+    if halt_mode not in HALT_MODES:
+        raise ValueError(f"Unknown halt_mode {halt_mode!r}; expected {HALT_MODES}")
     if bf16 and fp16:
         raise ValueError("Specify at most one of bf16 or fp16")
     if resume is not None and not resume.is_file():
@@ -486,7 +494,13 @@ def run_orbit_memory_experiment(
             loop_count=loop_count,
         )
         raw_model = build_orbit_memory_model(
-            cfg, variant, use_checkpoint=grad_checkpoint
+            cfg,
+            variant,
+            use_checkpoint=grad_checkpoint,
+            halt_mode=halt_mode,
+            halt_loss_eps=halt_loss_eps,
+            continue_weight=continue_weight,
+            deep_loop_prob=deep_loop_prob,
         ).to(device)
         opt = torch.optim.AdamW(raw_model.parameters(), lr=learning_rate)
         use_fp16 = bool(fp16 and has_cuda)
@@ -550,15 +564,15 @@ def run_orbit_memory_experiment(
             else:
                 reg_scale = 1.0
             with autocast_ctx():
-                logits, stats = model(xs, mem_idx=mem_t)
+                logits, stats = model(xs, mem_idx=mem_t, targets=ys)
                 ce_loss = F.cross_entropy(
                     logits.reshape(-1, cfg.vocab), ys.reshape(-1), ignore_index=-100
                 )
-                loss = (
-                    ce_loss
-                    + (lambda_loop * reg_scale) * stats["loop_reg"]
-                    + (lambda_mem * reg_scale) * stats["mem_reg"]
-                )
+                loss = ce_loss + (lambda_mem * reg_scale) * stats["mem_reg"]
+                if halt_mode == "loss_gated":
+                    loss = loss + halt_bce_weight * stats["halt_loss"]
+                else:
+                    loss = loss + (lambda_loop * reg_scale) * stats["loop_reg"]
             if not math_is_finite(float(loss.item())):
                 raise RuntimeError(
                     f"{variant} rank={rank} diverged at step {step}: loss={loss.item()}"
@@ -583,6 +597,14 @@ def run_orbit_memory_experiment(
                         elapsed_prev_sec + (time.perf_counter() - t0), 2
                     ),
                 }
+                if halt_mode == "loss_gated":
+                    row["train_halt_loss"] = round(float(stats["halt_loss"].item()), 4)
+                    row["train_step_drop"] = round(
+                        float(stats["mean_step_loss_drop"].item()), 4
+                    )
+                    row["train_cont_rate"] = round(
+                        float(stats["halt_continue_rate"].item()), 4
+                    )
                 history.append(row)
                 print(row, flush=True)
 
@@ -611,6 +633,8 @@ def run_orbit_memory_experiment(
                             "n_heads": n_heads,
                             "loop_count": loop_count,
                             "seq_len": seq_len,
+                            "halt_mode": halt_mode,
+                            "halt_norm": bool(raw_model.halt_norm),
                         },
                     },
                     ckpt_path,
@@ -713,6 +737,12 @@ def run_orbit_memory_experiment(
                 "n_unseen_facts": n_unseen_facts,
                 "lambda_loop": lambda_loop,
                 "lambda_mem": lambda_mem,
+                "halt_mode": halt_mode,
+                "halt_norm": bool(raw_model.halt_norm),
+                "halt_loss_eps": halt_loss_eps,
+                "halt_bce_weight": halt_bce_weight,
+                "continue_weight": continue_weight,
+                "deep_loop_prob": deep_loop_prob,
                 "gate_warmup_steps": warmup_steps,
             },
             "accounting": variant_memory_accounting(cfg, variant),
@@ -760,6 +790,11 @@ def main() -> None:
     parser.add_argument("--eval-seen-limit", type=int, default=200)
     parser.add_argument("--lambda-loop", type=float, default=0.003)
     parser.add_argument("--lambda-mem", type=float, default=0.0008)
+    parser.add_argument("--halt-mode", default="linear", choices=HALT_MODES)
+    parser.add_argument("--halt-loss-eps", type=float, default=0.02)
+    parser.add_argument("--halt-bce-weight", type=float, default=0.5)
+    parser.add_argument("--continue-weight", type=float, default=1.0)
+    parser.add_argument("--deep-loop-prob", type=float, default=0.5)
     parser.add_argument("--gate-warmup-steps", type=int, default=None)
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--fp16", action="store_true")
@@ -794,6 +829,11 @@ def main() -> None:
         eval_seen_limit=args.eval_seen_limit,
         lambda_loop=args.lambda_loop,
         lambda_mem=args.lambda_mem,
+        halt_mode=args.halt_mode,
+        halt_loss_eps=args.halt_loss_eps,
+        halt_bce_weight=args.halt_bce_weight,
+        continue_weight=args.continue_weight,
+        deep_loop_prob=args.deep_loop_prob,
         gate_warmup_steps=args.gate_warmup_steps,
         bf16=args.bf16,
         fp16=args.fp16,

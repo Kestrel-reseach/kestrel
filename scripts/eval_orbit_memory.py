@@ -37,6 +37,7 @@ from kestrel.orbit_memory import (  # noqa: E402
     SyntheticFact,
     build_hard_rag_suite,
     build_orbit_memory_model,
+    build_reasoning_eval_suite,
     build_synthetic_fact_dataset,
     effective_eval_flops_per_token,
     fact_answer_match,
@@ -165,7 +166,10 @@ def load_orbit_memory_checkpoint(
     )
     device = "cuda" if torch.cuda.is_available() else "cpu"
     device_name = torch.cuda.get_device_name(0) if device == "cuda" else "cpu"
-    model = build_orbit_memory_model(cfg, eff_variant, use_checkpoint=use_checkpoint)
+    eff_halt_norm = bool(saved_cfg.get("halt_norm", False))
+    model = build_orbit_memory_model(
+        cfg, eff_variant, use_checkpoint=use_checkpoint, halt_norm=eff_halt_norm
+    )
     model.load_state_dict(state_dict, strict=True)
     model = model.to(device)
     model.eval()
@@ -297,11 +301,18 @@ def _score_and_generate_item(
         elif "\n" in decoded:
             break
 
+    token_loops = stats.get("eval_token_loops")
+    if token_loops is not None and end > start:
+        target_loops = float(token_loops[0, start:end].mean().item())
+    else:
+        target_loops = float(stats["eval_executed_loops"])
+
     return {
         "decoded": tokenizer.decode(gen_ids),
         "nll_sum": nll_sum,
         "target_token_count": len(target_ids),
         "loops": float(stats["eval_executed_loops"]),
+        "target_loops": target_loops,
         "mem_rate": float(stats["eval_mem_rate"]),
         "chunk": chunk,
     }
@@ -312,7 +323,7 @@ def _summarize_telemetry(
 ) -> dict[str, Any]:
     mean_loops = round(sum(r["loops"] for r in rows) / max(len(rows), 1), 4)
     mean_mem = round(sum(r["mem_rate"] for r in rows) / max(len(rows), 1), 4)
-    return {
+    summary = {
         "items": len(rows),
         "mean_executed_loops": mean_loops,
         "mem_read_rate": mean_mem,
@@ -320,6 +331,11 @@ def _summarize_telemetry(
             cfg, variant, executed_loops=mean_loops, mem_rate=mean_mem
         ),
     }
+    if rows and "target_loops" in rows[0]:
+        summary["mean_target_loops"] = round(
+            sum(r["target_loops"] for r in rows) / len(rows), 4
+        )
+    return summary
 
 
 def evaluate_orbit_memory_on_probes(
@@ -404,6 +420,7 @@ def evaluate_orbit_memory_on_probes(
             )
             t_row = {
                 "loops": scored["loops"],
+                "target_loops": scored["target_loops"],
                 "mem_rate": scored["mem_rate"],
             }
             depth = int(item["depth"])
@@ -740,6 +757,184 @@ def evaluate_orbit_memory_on_rag_stress(
     }
 
 
+def _aggregate_reasoning_slice(
+    rows: list[dict[str, Any]], cfg: OrbitConfig, variant: str
+) -> dict[str, Any]:
+    n = len(rows)
+    correct = sum(1 for r in rows if r["correct"])
+    tok_total = sum(r["target_token_count"] for r in rows)
+    nll_total = sum(r["nll_sum"] for r in rows)
+    ci_lo, ci_hi = wilson_ci(correct, n) if n else (0.0, 0.0)
+    telem = _summarize_telemetry(rows, cfg, variant)
+    return {
+        "items": n,
+        "correct": correct,
+        "accuracy_pct": round(100.0 * correct / max(n, 1), 2),
+        "wilson_ci_95_pct": [round(ci_lo, 2), round(ci_hi, 2)],
+        "target_tokens": tok_total,
+        "mean_target_loss": round(nll_total / max(tok_total, 1), 4),
+        "mean_executed_loops": telem["mean_executed_loops"],
+        "mean_target_loops": telem.get(
+            "mean_target_loops", telem["mean_executed_loops"]
+        ),
+        "mem_read_rate": telem["mem_read_rate"],
+        "effective_flops_per_token": telem["effective_flops_per_token"],
+    }
+
+
+def score_loaded_model_on_reasoning_suite(
+    *,
+    model: Any,
+    tokenizer: Any,
+    cfg: OrbitConfig,
+    variant: str,
+    device: str,
+    mem_len: int = 24,
+    max_new_tokens: int = 12,
+    n_shallow: int = 100,
+    n_deep: int = 100,
+    reasoning_seed: int = 20260701,
+    retrieval_gate: bool = True,
+    bf16: bool = False,
+    fp16: bool = False,
+) -> dict[str, Any]:
+    """Score a loaded model on the disjoint shallow-vs-deep reasoning eval suite."""
+    import torch
+
+    items = build_reasoning_eval_suite(
+        seed=reasoning_seed, n_shallow=n_shallow, n_deep=n_deep
+    )
+    mem_index, _ = _prepare_memory_index(tokenizer=tokenizer, mem_len=mem_len)
+    was_training = bool(model.training)
+    model.eval()
+    autocast_ctx = _autocast_ctx(bf16=bf16, fp16=fp16, device=device)
+
+    all_rows: list[dict[str, Any]] = []
+    by_diff: dict[str, list[dict[str, Any]]] = {"shallow": [], "deep": []}
+    by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    t0 = time.perf_counter()
+    try:
+        with torch.inference_mode(), autocast_ctx:
+            for item in items:
+                scored = _score_and_generate_item(
+                    model=model,
+                    tokenizer=tokenizer,
+                    cfg=cfg,
+                    mem_index=mem_index,
+                    prompt=item.question,
+                    target=item.expected_answer,
+                    device=device,
+                    max_new_tokens=max_new_tokens,
+                    stop_on_probe_int=True,
+                    retrieval_gate=retrieval_gate,
+                )
+                pred = extract_probe_answer(scored["decoded"])
+                row = {
+                    "correct": pred == item.expected_answer,
+                    "nll_sum": scored["nll_sum"],
+                    "target_token_count": scored["target_token_count"],
+                    "loops": scored["loops"],
+                    "target_loops": scored["target_loops"],
+                    "mem_rate": scored["mem_rate"],
+                }
+                all_rows.append(row)
+                by_diff[item.difficulty].append(row)
+                by_task[item.task_type].append(row)
+    finally:
+        if was_training:
+            model.train()
+
+    shallow_s = _aggregate_reasoning_slice(by_diff["shallow"], cfg, variant)
+    deep_s = _aggregate_reasoning_slice(by_diff["deep"], cfg, variant)
+    return {
+        "eval_only": True,
+        "reasoning_seed": reasoning_seed,
+        "wall_time_sec": round(time.perf_counter() - t0, 2),
+        "overall": _aggregate_reasoning_slice(all_rows, cfg, variant),
+        "shallow": shallow_s,
+        "deep": deep_s,
+        "deep_minus_shallow_loops": round(
+            deep_s["mean_executed_loops"] - shallow_s["mean_executed_loops"], 4
+        ),
+        "deep_minus_shallow_target_loops": round(
+            deep_s["mean_target_loops"] - shallow_s["mean_target_loops"], 4
+        ),
+        "by_task": {
+            task: _aggregate_reasoning_slice(rows, cfg, variant)
+            for task, rows in sorted(by_task.items())
+        },
+    }
+
+
+def evaluate_orbit_memory_on_reasoning(
+    *,
+    ckpt_path: Path,
+    tokenizer_path: Path,
+    variant: str | None = None,
+    d_model: int | None = None,
+    d_ff: int | None = None,
+    n_layers: int | None = None,
+    n_heads: int | None = None,
+    loop_count: int | None = None,
+    max_seq: int | None = None,
+    mem_len: int = 24,
+    max_new_tokens: int = 12,
+    n_shallow: int = 100,
+    n_deep: int = 100,
+    reasoning_seed: int = 20260701,
+    retrieval_gate: bool = True,
+    bf16: bool = False,
+    fp16: bool = False,
+) -> dict[str, Any]:
+    """Run disjoint shallow-vs-deep reasoning eval on a saved Orbit-Memory checkpoint."""
+    model, bpe, cfg, eff_variant, ckpt_step, device, device_name = (
+        load_orbit_memory_checkpoint(
+            ckpt_path=ckpt_path,
+            tokenizer_path=tokenizer_path,
+            variant=variant,
+            d_model=d_model,
+            d_ff=d_ff,
+            n_layers=n_layers,
+            n_heads=n_heads,
+            loop_count=loop_count,
+            max_seq=max_seq,
+            bf16=bf16,
+            fp16=fp16,
+        )
+    )
+    res = score_loaded_model_on_reasoning_suite(
+        model=model,
+        tokenizer=bpe,
+        cfg=cfg,
+        variant=eff_variant,
+        device=device,
+        mem_len=mem_len,
+        max_new_tokens=max_new_tokens,
+        n_shallow=n_shallow,
+        n_deep=n_deep,
+        reasoning_seed=reasoning_seed,
+        retrieval_gate=retrieval_gate,
+        bf16=bf16,
+        fp16=fp16,
+    )
+    return {
+        "step": "orbit_memory_reasoning_eval",
+        "git_commit": _git_rev(REPO_ROOT),
+        "variant": eff_variant,
+        "device": device,
+        "device_name": device_name,
+        "inputs": {
+            "ckpt": str(ckpt_path),
+            "ckpt_sha256": _sha256_file(ckpt_path),
+            "ckpt_step": ckpt_step,
+            "tokenizer": str(tokenizer_path),
+            "tokenizer_sha256": _sha256_file(tokenizer_path),
+        },
+        **res,
+    }
+
+
 def generate_orbit_memory_reply(
     *,
     model: Any,
@@ -810,7 +1005,9 @@ def generate_orbit_memory_reply(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--mode", required=True, choices=("probes", "rag_stress", "ask", "chat")
+        "--mode",
+        required=True,
+        choices=("probes", "rag_stress", "reasoning", "ask", "chat"),
     )
     parser.add_argument("--ckpt", type=Path, required=True)
     parser.add_argument("--bpe-tokenizer", type=Path, required=True)
@@ -827,6 +1024,9 @@ def main() -> None:
     parser.add_argument("--n-paraphrase", type=int, default=100)
     parser.add_argument("--n-abstention", type=int, default=100)
     parser.add_argument("--rag-seed", type=int, default=20260301)
+    parser.add_argument("--n-shallow", type=int, default=100)
+    parser.add_argument("--n-deep", type=int, default=100)
+    parser.add_argument("--reasoning-seed", type=int, default=20260701)
     parser.add_argument("--abstention-answer", default="Unknown")
     parser.add_argument("--retrieval-gate", action="store_true")
     parser.add_argument("--d-model", type=int, default=None)
@@ -921,6 +1121,48 @@ def main() -> None:
                     "variant": result["variant"],
                     "overall": result["overall"],
                     "by_slice": result["by_slice"],
+                },
+                indent=2,
+            )
+        )
+        return
+
+    if args.mode == "reasoning":
+        out_path = args.out or (_private_dir() / "orbit_memory_reasoning" / "eval.json")
+        assert_not_locked_path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        result = evaluate_orbit_memory_on_reasoning(
+            ckpt_path=args.ckpt,
+            tokenizer_path=args.bpe_tokenizer,
+            variant=args.variant,
+            d_model=args.d_model,
+            d_ff=args.d_ff,
+            n_layers=args.n_layers,
+            n_heads=args.n_heads,
+            loop_count=args.loop_count,
+            max_seq=args.max_seq,
+            mem_len=args.mem_len,
+            max_new_tokens=args.max_new_tokens,
+            n_shallow=args.n_shallow,
+            n_deep=args.n_deep,
+            reasoning_seed=args.reasoning_seed,
+            retrieval_gate=args.retrieval_gate,
+            bf16=args.bf16,
+            fp16=args.fp16,
+        )
+        out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"Wrote {out_path}\n"
+            + json.dumps(
+                {
+                    "variant": result["variant"],
+                    "overall": result["overall"],
+                    "shallow": result["shallow"],
+                    "deep": result["deep"],
+                    "deep_minus_shallow_loops": result["deep_minus_shallow_loops"],
+                    "deep_minus_shallow_target_loops": result[
+                        "deep_minus_shallow_target_loops"
+                    ],
                 },
                 indent=2,
             )
