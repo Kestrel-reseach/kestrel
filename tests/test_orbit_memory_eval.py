@@ -737,3 +737,55 @@ def test_loss_gated_model_compat_and_sft_reasoning_end_to_end(tmp_path: Path) ->
 
     with pytest.raises(ValueError, match="halt_mode"):
         build_orbit_memory_model(cfg, "Orbit_Memory", halt_mode="bogus")
+
+
+def test_sample_mixed_batch_reasoning_uses_neutral_memory_and_validates(
+    tmp_path: Path,
+) -> None:
+    import random
+
+    torch = pytest.importorskip("torch")
+    from scripts.train_orbit_memory import _sample_mixed_batch
+
+    chunks = [Chunk(chunk_id="c0", text="prose token sample", source="corpus")]
+    idx = FastMemoryIndex(
+        store_dir=tmp_path / "mix_store",
+        chunks=chunks,
+        chunk_token_ids=[[5, 6, 7]],
+        mem_len=6,
+        build_store=False,
+    )
+    reasoning_pool = [([1, 2, 3, 0, 0, 0], [-100, -100, 3, 4, -100, -100])]
+    tok = type("Tok", (), {"decode": lambda self, ids: "prose token"})()
+    xs, ys, mem = _sample_mixed_batch(
+        corpus_tokens=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        seen_facts=[],
+        tokenizer=tok,
+        mem_index=idx,
+        batch_size=3,
+        seq_len=6,
+        fact_fraction=0.0,
+        rng=random.Random(7),
+        device="cpu",
+        reasoning_pool=reasoning_pool,
+        reasoning_fraction=1.0,
+    )
+    assert xs.shape == (3, 6) and ys.shape == (3, 6) and mem.shape == (3, 6)
+    assert torch.equal(mem, torch.zeros((3, 6), dtype=torch.long))
+    assert (ys[:, 0] == -100).all()
+
+    # Check end-to-end validation rejects invalid fraction sum.
+    from scripts.train_orbit_memory import run_orbit_memory_experiment
+
+    dummy = tmp_path / "d.txt"
+    dummy.write_text("hello world\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="fact_fraction \\+ reasoning_fraction"):
+        run_orbit_memory_experiment(
+            variant="Orbit_Memory",
+            train_corpus=dummy,
+            heldout_corpus=dummy,
+            bpe_tokenizer=dummy,
+            out_dir=tmp_path / "out",
+            fact_fraction=0.6,
+            reasoning_fraction=0.5,
+        )
