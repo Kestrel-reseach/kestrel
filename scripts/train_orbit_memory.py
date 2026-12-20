@@ -39,8 +39,10 @@ from kestrel.orbit_memory import (  # noqa: E402
     FastMemoryIndex,
     SyntheticFact,
     build_orbit_memory_model,
+    build_reasoning_examples,
     build_synthetic_fact_dataset,
     effective_eval_flops_per_token,
+    encode_sft_pair,
     fact_answer_match,
     load_corpus_texts,
     load_token_memmap,
@@ -163,6 +165,8 @@ def _sample_mixed_batch(
     fact_fraction: float,
     rng: random.Random,
     device: str,
+    reasoning_pool: list[tuple[list[int], list[int]]] | None = None,
+    reasoning_fraction: float = 0.0,
 ) -> tuple[Any, Any, Any]:
     import torch
 
@@ -170,14 +174,22 @@ def _sample_mixed_batch(
     xs_list: list[list[int]] = []
     ys_list: list[list[int]] = []
     queries: list[str] = []
+    neutral_indices: list[int] = []
 
-    for _ in range(batch_size):
-        if seen_facts and rng.random() < fact_fraction:
+    for batch_i in range(batch_size):
+        roll = rng.random()
+        if seen_facts and roll < fact_fraction:
             fact = rng.choice(seen_facts)
             x_seq, y_seq, query = _encode_fact_example(fact, tokenizer, seq_len)
             xs_list.append(x_seq)
             ys_list.append(y_seq)
             queries.append(query)
+        elif reasoning_pool and roll < (fact_fraction + reasoning_fraction):
+            x_seq, y_seq = rng.choice(reasoning_pool)
+            xs_list.append(x_seq)
+            ys_list.append(y_seq)
+            queries.append("context")
+            neutral_indices.append(batch_i)
         else:
             start = rng.randrange(0, n_corpus - seq_len - 1)
             xs_list.append([int(t) for t in corpus_tokens[start : start + seq_len]])
@@ -189,6 +201,10 @@ def _sample_mixed_batch(
             queries.append(tokenizer.decode(prefix_ids) if prefix_ids else "context")
 
     mem_ids = mem_index.lookup_token_ids(queries)
+    if neutral_indices:
+        pad_slot = [0] * mem_index.mem_len
+        for batch_i in neutral_indices:
+            mem_ids[batch_i] = pad_slot
     return (
         torch.tensor(xs_list, dtype=torch.long, device=device),
         torch.tensor(ys_list, dtype=torch.long, device=device),
@@ -378,6 +394,9 @@ def run_orbit_memory_experiment(
     learning_rate: float = 3e-4,
     seed: int = 20260102,
     fact_fraction: float = 0.25,
+    reasoning_fraction: float = 0.0,
+    n_reasoning_train: int = 4000,
+    reasoning_deep_fraction: float = 0.5,
     n_seen_facts: int = 4000,
     n_unseen_facts: int = 200,
     eval_seen_limit: int = 200,
@@ -387,6 +406,7 @@ def run_orbit_memory_experiment(
     halt_loss_eps: float = 0.02,
     halt_bce_weight: float = 0.5,
     continue_weight: float = 1.0,
+    prompt_halt_weight: float = 0.0,
     deep_loop_prob: float = 0.5,
     gate_warmup_steps: int | None = None,
     bf16: bool = False,
@@ -414,6 +434,27 @@ def run_orbit_memory_experiment(
         raise ValueError(f"Unknown variant {variant!r}; expected {VARIANTS}")
     if halt_mode not in HALT_MODES:
         raise ValueError(f"Unknown halt_mode {halt_mode!r}; expected {HALT_MODES}")
+    if not (0.0 <= fact_fraction <= 1.0):
+        raise ValueError(f"fact_fraction must be in [0, 1], got {fact_fraction}")
+    if not (0.0 <= reasoning_fraction <= 1.0):
+        raise ValueError(
+            f"reasoning_fraction must be in [0, 1], got {reasoning_fraction}"
+        )
+    if fact_fraction + reasoning_fraction > 1.0:
+        raise ValueError(
+            "fact_fraction + reasoning_fraction must be <= 1.0, "
+            f"got {fact_fraction} + {reasoning_fraction}"
+        )
+    if n_reasoning_train < 0:
+        raise ValueError(f"n_reasoning_train must be >= 0, got {n_reasoning_train}")
+    if reasoning_fraction > 0.0 and n_reasoning_train == 0:
+        raise ValueError("n_reasoning_train must be > 0 when reasoning_fraction > 0")
+    if not (0.0 <= reasoning_deep_fraction <= 1.0):
+        raise ValueError(
+            f"reasoning_deep_fraction must be in [0, 1], got {reasoning_deep_fraction}"
+        )
+    if prompt_halt_weight < 0.0:
+        raise ValueError(f"prompt_halt_weight must be >= 0, got {prompt_halt_weight}")
     if bf16 and fp16:
         raise ValueError("Specify at most one of bf16 or fp16")
     if resume is not None and not resume.is_file():
@@ -471,6 +512,23 @@ def run_orbit_memory_experiment(
         seen_facts, unseen_facts = build_synthetic_fact_dataset(
             seed=seed + 100, n_seen=n_seen_facts, n_unseen=n_unseen_facts
         )
+        reasoning_pool: list[tuple[list[int], list[int]]] = []
+        if reasoning_fraction > 0.0:
+            raw_reasoning = build_reasoning_examples(
+                seed=seed + 200,
+                count=n_reasoning_train,
+                deep_fraction=reasoning_deep_fraction,
+            )
+
+            def _enc_reasoning(text: str) -> list[int]:
+                return [int(i) for i in bpe.encode(text).ids]
+
+            for ex in raw_reasoning:
+                reasoning_pool.append(
+                    encode_sft_pair(
+                        ex["prompt"], ex["response"], _enc_reasoning, max_seq=seq_len
+                    )
+                )
         if is_main:
             out_dir.mkdir(parents=True, exist_ok=True)
         mem_index = _build_memory_bank(
@@ -500,6 +558,7 @@ def run_orbit_memory_experiment(
             halt_mode=halt_mode,
             halt_loss_eps=halt_loss_eps,
             continue_weight=continue_weight,
+            prompt_halt_weight=prompt_halt_weight,
             deep_loop_prob=deep_loop_prob,
         ).to(device)
         opt = torch.optim.AdamW(raw_model.parameters(), lr=learning_rate)
@@ -556,6 +615,8 @@ def run_orbit_memory_experiment(
                 fact_fraction=fact_fraction,
                 rng=rng,
                 device=device,
+                reasoning_pool=reasoning_pool,
+                reasoning_fraction=reasoning_fraction,
             )
             if step <= warmup_steps:
                 reg_scale = 0.0
@@ -733,6 +794,9 @@ def run_orbit_memory_experiment(
                 "learning_rate": learning_rate,
                 "seed": seed,
                 "fact_fraction": fact_fraction,
+                "reasoning_fraction": reasoning_fraction,
+                "n_reasoning_train": n_reasoning_train if reasoning_fraction > 0 else 0,
+                "reasoning_deep_fraction": reasoning_deep_fraction,
                 "n_seen_facts": n_seen_facts,
                 "n_unseen_facts": n_unseen_facts,
                 "lambda_loop": lambda_loop,
@@ -742,6 +806,7 @@ def run_orbit_memory_experiment(
                 "halt_loss_eps": halt_loss_eps,
                 "halt_bce_weight": halt_bce_weight,
                 "continue_weight": continue_weight,
+                "prompt_halt_weight": prompt_halt_weight,
                 "deep_loop_prob": deep_loop_prob,
                 "gate_warmup_steps": warmup_steps,
             },
@@ -785,6 +850,9 @@ def main() -> None:
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=20260102)
     parser.add_argument("--fact-fraction", type=float, default=0.25)
+    parser.add_argument("--reasoning-fraction", type=float, default=0.0)
+    parser.add_argument("--n-reasoning-train", type=int, default=4000)
+    parser.add_argument("--reasoning-deep-fraction", type=float, default=0.5)
     parser.add_argument("--n-seen-facts", type=int, default=4000)
     parser.add_argument("--n-unseen-facts", type=int, default=200)
     parser.add_argument("--eval-seen-limit", type=int, default=200)
@@ -794,6 +862,7 @@ def main() -> None:
     parser.add_argument("--halt-loss-eps", type=float, default=0.02)
     parser.add_argument("--halt-bce-weight", type=float, default=0.5)
     parser.add_argument("--continue-weight", type=float, default=1.0)
+    parser.add_argument("--prompt-halt-weight", type=float, default=0.0)
     parser.add_argument("--deep-loop-prob", type=float, default=0.5)
     parser.add_argument("--gate-warmup-steps", type=int, default=None)
     parser.add_argument("--bf16", action="store_true")
@@ -824,6 +893,9 @@ def main() -> None:
         learning_rate=args.learning_rate,
         seed=args.seed,
         fact_fraction=args.fact_fraction,
+        reasoning_fraction=args.reasoning_fraction,
+        n_reasoning_train=args.n_reasoning_train,
+        reasoning_deep_fraction=args.reasoning_deep_fraction,
         n_seen_facts=args.n_seen_facts,
         n_unseen_facts=args.n_unseen_facts,
         eval_seen_limit=args.eval_seen_limit,
@@ -833,6 +905,7 @@ def main() -> None:
         halt_loss_eps=args.halt_loss_eps,
         halt_bce_weight=args.halt_bce_weight,
         continue_weight=args.continue_weight,
+        prompt_halt_weight=args.prompt_halt_weight,
         deep_loop_prob=args.deep_loop_prob,
         gate_warmup_steps=args.gate_warmup_steps,
         bf16=args.bf16,
