@@ -17,7 +17,9 @@ from typing import Any
 
 from kestrel.orbit_core import OrbitConfig, b1_plain_layers
 
-_INT_PATTERN = re.compile(r"-?\d+")
+_INT_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_.\-+])(?<!\d,)-?\d+(?!(?:\.\d|,\d|[A-Za-z0-9_\-+]))"
+)
 
 
 def assert_not_locked_path(path: Path) -> None:
@@ -58,7 +60,11 @@ def load_probe_items(path: Path) -> list[dict[str, Any]]:
 
 
 def extract_probe_answer(generated: str) -> str:
-    """Extract the first signed integer from the first non-empty generated line."""
+    """Extract the first standalone signed integer from the first non-empty line.
+
+    Rejects digits glued to variable names, hyphens, decimals, or comma-grouped
+    numbers (e.g. ``x5``, ``18-30``, ``42.5``, ``1,000``).
+    """
     stripped = generated.strip()
     if not stripped:
         return ""
