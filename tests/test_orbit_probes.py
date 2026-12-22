@@ -29,8 +29,24 @@ def test_assert_not_locked_path_fails_closed() -> None:
 def test_extract_probe_answer_handles_edge_cases() -> None:
     assert extract_probe_answer(" 42\n99") == "42"
     assert extract_probe_answer("Answer: -17 remaining") == "-17"
+    assert extract_probe_answer("42.") == "42"
+    assert extract_probe_answer("0") == "0"
     assert extract_probe_answer("") == ""
     assert extract_probe_answer("no number here") == ""
+
+
+def test_extract_probe_answer_rejects_glued_and_noisy_tokens() -> None:
+    # Real Option A raw-output false positives and non-integer tokens.
+    assert extract_probe_answer("x5 = x5 = x5 = x5 = ") == ""
+    assert extract_probe_answer("x9") == ""
+    assert extract_probe_answer("x2") == ""
+    assert extract_probe_answer("18-30-30, and then r") == ""
+    assert extract_probe_answer("5,000,000,000,000,00") == ""
+    assert extract_probe_answer("A = x0") == ""
+    assert extract_probe_answer("42.5") == ""
+    assert extract_probe_answer("36a") == ""
+    assert extract_probe_answer("1,000") == ""
+    assert extract_probe_answer("foo12bar") == ""
 
 
 def test_encode_probe_pair_alignment_fallback_and_max_seq() -> None:
