@@ -166,9 +166,14 @@ def load_orbit_memory_checkpoint(
     )
     device = "cuda" if torch.cuda.is_available() else "cpu"
     device_name = torch.cuda.get_device_name(0) if device == "cuda" else "cpu"
+    eff_halt_mode = str(saved_cfg.get("halt_mode") or "linear")
     eff_halt_norm = bool(saved_cfg.get("halt_norm", False))
     model = build_orbit_memory_model(
-        cfg, eff_variant, use_checkpoint=use_checkpoint, halt_norm=eff_halt_norm
+        cfg,
+        eff_variant,
+        use_checkpoint=use_checkpoint,
+        halt_mode=eff_halt_mode,
+        halt_norm=eff_halt_norm,
     )
     model.load_state_dict(state_dict, strict=True)
     model = model.to(device)

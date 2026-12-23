@@ -789,3 +789,92 @@ def test_sample_mixed_batch_reasoning_uses_neutral_memory_and_validates(
             fact_fraction=0.6,
             reasoning_fraction=0.5,
         )
+
+
+def test_fixed_halt_mode_disables_act_freezes_halt_gate_and_reloads(
+    tmp_path: Path,
+) -> None:
+    torch = pytest.importorskip("torch")
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    from scripts.eval_orbit_memory import load_orbit_memory_checkpoint
+
+    cfg = OrbitConfig(
+        vocab=24,
+        d_model=16,
+        d_ff=32,
+        n_layers_total=4,
+        n_heads=2,
+        max_seq=16,
+        loop_count=2,
+    )
+    linear = build_orbit_memory_model(cfg, "Orbit_Memory", halt_mode="linear")
+    fixed = build_orbit_memory_model(cfg, "Orbit_Memory", halt_mode="fixed")
+
+    # Preserve exact state_dict compatibility across modes while freezing halt_gate.
+    assert set(fixed.state_dict().keys()) == set(linear.state_dict().keys())
+    assert all(not p.requires_grad for p in fixed.halt_gate.parameters())
+
+    # Force halt_gate bias huge: ACT would halt at loop 1, fixed must run all 2 loops.
+    torch.nn.init.constant_(fixed.halt_gate.bias, 100.0)
+    idx = torch.randint(0, cfg.vocab, (2, 6))
+    mem = torch.randint(0, cfg.vocab, (2, 4))
+    tgt = idx.clone()
+
+    fixed.train()
+    logits_tr, stats_tr = fixed(idx, mem_idx=mem, targets=tgt)
+    assert logits_tr.shape == (2, 6, cfg.vocab)
+    assert stats_tr["eval_executed_loops"] == 2.0
+    assert float(stats_tr["mean_loops"].item()) == 2.0
+    assert float(stats_tr["loop_reg"].item()) == 0.0
+    assert float(stats_tr["halt_loss"].item()) == 0.0
+    assert float(stats_tr["mem_reg"].item()) > 0.0
+    loss = logits_tr.float().mean()
+    loss.backward()
+    assert all(p.grad is None for p in fixed.halt_gate.parameters())
+
+    fixed.eval()
+    with torch.no_grad():
+        _, stats_ev = fixed(idx, mem_idx=mem)
+    assert stats_ev["eval_executed_loops"] == 2.0
+    assert torch.all(stats_ev["eval_token_loops"] == 2.0)
+
+    # Checkpoint reload must preserve halt_mode='fixed' instead of defaulting to linear.
+    tok = Tokenizer(
+        WordLevel(vocab={f"t{i}": i for i in range(cfg.vocab)}, unk_token="t0")
+    )
+    tok.pre_tokenizer = Whitespace()
+    tok_path = tmp_path / "tok.json"
+    tok.save(str(tok_path))
+    ckpt_path = tmp_path / "fixed.pt"
+    torch.save(
+        {
+            "step": 3,
+            "model": fixed.state_dict(),
+            "config": {
+                "variant": "Orbit_Memory",
+                "vocab": cfg.vocab,
+                "d_model": cfg.d_model,
+                "d_ff": cfg.d_ff,
+                "n_layers": cfg.n_layers_total,
+                "n_heads": cfg.n_heads,
+                "loop_count": cfg.loop_count,
+                "seq_len": cfg.max_seq,
+                "halt_mode": "fixed",
+                "halt_norm": False,
+            },
+        },
+        ckpt_path,
+    )
+    reloaded, _, _, eff_var, step, _, _ = load_orbit_memory_checkpoint(
+        ckpt_path=ckpt_path, tokenizer_path=tok_path
+    )
+    assert eff_var == "Orbit_Memory" and step == 3
+    assert reloaded.halt_mode == "fixed"
+    assert all(not p.requires_grad for p in reloaded.halt_gate.parameters())
+    dev = next(reloaded.parameters()).device
+    with torch.no_grad():
+        _, stats_rl = reloaded(idx.to(dev), mem_idx=mem.to(dev))
+    assert stats_rl["eval_executed_loops"] == 2.0

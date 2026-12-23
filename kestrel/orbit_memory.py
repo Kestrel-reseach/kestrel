@@ -32,7 +32,7 @@ from kestrel.orbit_core import OrbitConfig, b1_plain_layers, block_params
 from kestrel.orbit_probes import assert_not_locked_path, encode_probe_pair
 
 VARIANTS = ("O2", "B1_retrieval", "Orbit_Memory")
-HALT_MODES = ("linear", "loss_gated")
+HALT_MODES = ("linear", "loss_gated", "fixed")
 
 _SYLLABLES_A = (
     "Vel",
@@ -700,6 +700,11 @@ def build_orbit_memory_model(
                     nn.init.constant_(self.mem_gate.bias, 0.0)
                     nn.init.zeros_(self.halt_gate.weight)
                     nn.init.constant_(self.halt_gate.bias, -1.0)
+                    if halt_mode == "fixed":
+                        # Freeze unused halt head so DDP never waits on dead gradients
+                        # while preserving state_dict key compatibility across modes.
+                        for param in self.halt_gate.parameters():
+                            param.requires_grad_(False)
 
             self.ln_f = nn.LayerNorm(cfg.d_model)
             self.head = nn.Linear(cfg.d_model, cfg.vocab, bias=False)
@@ -789,7 +794,67 @@ def build_orbit_memory_model(
             mem_emb = self.embed(mem_idx)
             batch_sz, seq_len, _ = x.shape
 
-            if self.training:
+            if self.halt_mode == "fixed":
+                # Fixed-depth isolation mode (ACT off): always execute cfg.loop_count
+                # shared-core passes while keeping conditional memory gating intact.
+                if self.training:
+                    mem_gate_sum = torch.zeros(
+                        (batch_sz, seq_len, 1), device=x.device, dtype=torch.float32
+                    )
+                    cur = x
+                    for _ in range(cfg.loop_count):
+                        cur = self._run_block(self.core, cur + injected.to(cur.dtype))
+                        g_mem = torch.sigmoid(self.mem_gate(cur).float())
+                        cur = cur + g_mem.to(cur.dtype) * self.mem_attn(cur, mem_emb)
+                        mem_gate_sum = mem_gate_sum + g_mem
+                    x = cur
+                    mean_loops = x.new_tensor(float(cfg.loop_count))
+                    mean_mem_gate = (mem_gate_sum / float(cfg.loop_count)).mean()
+                    stats["mean_loops"] = mean_loops
+                    stats["mean_mem_gate"] = mean_mem_gate
+                    stats["loop_reg"] = x.new_tensor(0.0)
+                    stats["mem_reg"] = mean_mem_gate
+                    stats["halt_loss"] = x.new_tensor(0.0)
+                    stats["mean_step_loss_drop"] = x.new_tensor(0.0)
+                    stats["halt_continue_rate"] = x.new_tensor(0.0)
+                    stats["eval_executed_loops"] = float(cfg.loop_count)
+                    stats["eval_mem_rate"] = float(mean_mem_gate.item())
+                else:
+                    token_loops = torch.full(
+                        (batch_sz, seq_len, 1),
+                        float(cfg.loop_count),
+                        device=x.device,
+                        dtype=torch.float32,
+                    )
+                    mem_calls = 0.0
+                    mem_slots = 0.0
+                    cur = x
+                    for _ in range(cfg.loop_count):
+                        cur = self._run_block(self.core, cur + injected.to(cur.dtype))
+                        g_mem = torch.sigmoid(self.mem_gate(cur).float())
+                        use_mem = g_mem >= self.mem_threshold
+                        mem_calls += float(use_mem.sum().item())
+                        mem_slots += float(batch_sz * seq_len)
+                        if bool(use_mem.any()):
+                            mem_delta = self.mem_attn(cur, mem_emb)
+                            cur = (
+                                cur
+                                + (g_mem * use_mem.to(torch.float32)).to(cur.dtype)
+                                * mem_delta
+                            )
+                    x = cur
+                    mem_rate = mem_calls / max(mem_slots, 1.0)
+                    stats["mean_loops"] = token_loops.mean()
+                    stats["mean_mem_gate"] = x.new_tensor(mem_rate)
+                    stats["loop_reg"] = x.new_tensor(0.0)
+                    stats["mem_reg"] = x.new_tensor(0.0)
+                    stats["halt_loss"] = x.new_tensor(0.0)
+                    stats["mean_step_loss_drop"] = x.new_tensor(0.0)
+                    stats["halt_continue_rate"] = x.new_tensor(0.0)
+                    stats["eval_executed_loops"] = float(cfg.loop_count)
+                    stats["eval_mem_rate"] = mem_rate
+                    stats["eval_token_loops"] = token_loops.squeeze(-1).detach()
+            elif self.training:
                 use_loss_gated = self.halt_mode == "loss_gated" and targets is not None
                 cum_halt = torch.zeros(
                     (batch_sz, seq_len, 1), device=x.device, dtype=torch.float32
