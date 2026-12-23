@@ -878,3 +878,114 @@ def test_fixed_halt_mode_disables_act_freezes_halt_gate_and_reloads(
     with torch.no_grad():
         _, stats_rl = reloaded(idx.to(dev), mem_idx=mem.to(dev))
     assert stats_rl["eval_executed_loops"] == 2.0
+
+
+def test_modern_backbone_accounting_forward_backward_and_reload(
+    tmp_path: Path,
+) -> None:
+    torch = pytest.importorskip("torch")
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    from kestrel.orbit_memory import variant_memory_accounting
+    from scripts.eval_orbit_memory import load_orbit_memory_checkpoint
+    from scripts.train_orbit_memory import _validate_resume_checkpoint
+
+    cfg = OrbitConfig(
+        vocab=32,
+        d_model=32,
+        d_ff=48,
+        n_layers_total=6,
+        n_heads=4,
+        max_seq=16,
+        loop_count=2,
+    )
+    for variant in ("O2", "B1_retrieval", "Orbit_Memory"):
+        model = build_orbit_memory_model(
+            cfg,
+            variant,
+            arch="modern",
+            n_kv_heads=2,
+            halt_mode="fixed" if variant == "Orbit_Memory" else "linear",
+        )
+        assert model.pos is None
+        assert model.arch == "modern"
+        assert model.n_kv_heads == 2
+        assert "pos.weight" not in model.state_dict()
+        acct = variant_memory_accounting(cfg, variant, arch="modern", n_kv_heads=2)
+        actual_params = sum(p.numel() for p in model.parameters())
+        assert acct["unique_params"] == actual_params
+
+        idx = torch.randint(0, cfg.vocab, (2, 10))
+        mem = torch.randint(0, cfg.vocab, (2, 4))
+        model.train()
+        logits, stats = model(idx, mem_idx=None if variant == "O2" else mem)
+        assert logits.shape == (2, 10, cfg.vocab)
+        logits.float().mean().backward()
+        assert stats["eval_executed_loops"] == (
+            0.0 if variant == "B1_retrieval" else 2.0
+        )
+
+    # RoPE must handle sequences longer than max_seq without a pos.weight ceiling.
+    b1_mod = build_orbit_memory_model(cfg, "B1_retrieval", arch="modern", n_kv_heads=2)
+    b1_mod.eval()
+    with torch.no_grad():
+        long_idx = torch.randint(0, cfg.vocab, (1, 20))
+        long_mem = torch.randint(0, cfg.vocab, (1, 4))
+        long_logits, _ = b1_mod(long_idx, mem_idx=long_mem)
+        assert long_logits.shape == (1, 20, cfg.vocab)
+
+    # Fail loud on invalid arch / GQA settings.
+    with pytest.raises(ValueError, match="arch"):
+        build_orbit_memory_model(cfg, "B1_retrieval", arch="bogus")
+    with pytest.raises(ValueError, match="n_kv_heads"):
+        build_orbit_memory_model(cfg, "B1_retrieval", arch="modern", n_kv_heads=3)
+    with pytest.raises(ValueError, match="requires arch='modern'"):
+        build_orbit_memory_model(cfg, "B1_retrieval", arch="legacy", n_kv_heads=2)
+
+    # Checkpoint reload preserves arch='modern' and n_kv_heads=2.
+    tok = Tokenizer(
+        WordLevel(vocab={f"t{i}": i for i in range(cfg.vocab)}, unk_token="t0")
+    )
+    tok.pre_tokenizer = Whitespace()
+    tok_path = tmp_path / "tok.json"
+    tok.save(str(tok_path))
+    ckpt_path = tmp_path / "modern_b1.pt"
+    ckpt = {
+        "step": 2,
+        "model": b1_mod.state_dict(),
+        "config": {
+            "variant": "B1_retrieval",
+            "vocab": cfg.vocab,
+            "d_model": cfg.d_model,
+            "d_ff": cfg.d_ff,
+            "n_layers": cfg.n_layers_total,
+            "n_heads": cfg.n_heads,
+            "loop_count": cfg.loop_count,
+            "seq_len": cfg.max_seq,
+            "arch": "modern",
+            "n_kv_heads": 2,
+            "rope_theta": 10000.0,
+        },
+    }
+    torch.save(ckpt, ckpt_path)
+    reloaded, _, _, eff_var, step, _, _ = load_orbit_memory_checkpoint(
+        ckpt_path=ckpt_path, tokenizer_path=tok_path
+    )
+    assert eff_var == "B1_retrieval" and step == 2
+    assert reloaded.arch == "modern" and reloaded.n_kv_heads == 2
+
+    with pytest.raises(ValueError, match="mismatch on arch"):
+        _validate_resume_checkpoint(
+            ckpt, ckpt_path, variant="B1_retrieval", cfg=cfg, arch="legacy"
+        )
+    with pytest.raises(ValueError, match="mismatch on n_kv_heads"):
+        _validate_resume_checkpoint(
+            ckpt,
+            ckpt_path,
+            variant="B1_retrieval",
+            cfg=cfg,
+            arch="modern",
+            n_kv_heads=4,
+        )

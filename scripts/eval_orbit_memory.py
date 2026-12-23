@@ -139,21 +139,35 @@ def load_orbit_memory_checkpoint(
     )
     eff_n_heads = _resolve_n_heads(eff_d_model, saved_cfg, n_heads)
 
-    if "embed.weight" not in state_dict or "pos.weight" not in state_dict:
-        raise ValueError(f"Checkpoint {ckpt_path} missing embed.weight or pos.weight")
+    eff_arch = str(saved_cfg.get("arch") or "legacy")
+    eff_n_kv_heads = (
+        int(saved_cfg["n_kv_heads"])
+        if saved_cfg.get("n_kv_heads") is not None
+        else None
+    )
+    eff_rope_theta = float(saved_cfg.get("rope_theta", 10000.0))
+
+    if "embed.weight" not in state_dict:
+        raise ValueError(f"Checkpoint {ckpt_path} missing embed.weight")
     ckpt_vocab, ckpt_d_model = state_dict["embed.weight"].shape
-    ckpt_max_seq, ckpt_pos_d = state_dict["pos.weight"].shape
-    if (ckpt_vocab, ckpt_d_model, ckpt_pos_d, ckpt_max_seq) != (
-        vocab_size,
-        eff_d_model,
-        eff_d_model,
-        eff_max_seq,
-    ):
+    if (ckpt_vocab, ckpt_d_model) != (vocab_size, eff_d_model):
         raise ValueError(
             "Checkpoint shape mismatch against tokenizer/config: "
-            f"ckpt embed=({ckpt_vocab}, {ckpt_d_model}) pos=({ckpt_max_seq}, {ckpt_pos_d}) "
-            f"vs tokenizer/config vocab={vocab_size} d_model={eff_d_model} max_seq={eff_max_seq}"
+            f"ckpt embed=({ckpt_vocab}, {ckpt_d_model}) "
+            f"vs tokenizer/config vocab={vocab_size} d_model={eff_d_model}"
         )
+    if eff_arch == "legacy":
+        if "pos.weight" not in state_dict:
+            raise ValueError(f"Legacy checkpoint {ckpt_path} missing pos.weight")
+        ckpt_max_seq, ckpt_pos_d = state_dict["pos.weight"].shape
+        if (ckpt_pos_d, ckpt_max_seq) != (eff_d_model, eff_max_seq):
+            raise ValueError(
+                "Checkpoint pos.weight mismatch against config: "
+                f"ckpt pos=({ckpt_max_seq}, {ckpt_pos_d}) "
+                f"vs d_model={eff_d_model} max_seq={eff_max_seq}"
+            )
+    elif "pos.weight" in state_dict:
+        raise ValueError(f"Modern checkpoint {ckpt_path} unexpectedly has pos.weight")
 
     cfg = OrbitConfig(
         vocab=vocab_size,
@@ -174,6 +188,9 @@ def load_orbit_memory_checkpoint(
         use_checkpoint=use_checkpoint,
         halt_mode=eff_halt_mode,
         halt_norm=eff_halt_norm,
+        arch=eff_arch,
+        n_kv_heads=eff_n_kv_heads,
+        rope_theta=eff_rope_theta,
     )
     model.load_state_dict(state_dict, strict=True)
     model = model.to(device)
@@ -324,7 +341,12 @@ def _score_and_generate_item(
 
 
 def _summarize_telemetry(
-    rows: list[dict[str, Any]], cfg: OrbitConfig, variant: str
+    rows: list[dict[str, Any]],
+    cfg: OrbitConfig,
+    variant: str,
+    *,
+    arch: str = "legacy",
+    n_kv_heads: int | None = None,
 ) -> dict[str, Any]:
     mean_loops = round(sum(r["loops"] for r in rows) / max(len(rows), 1), 4)
     mean_mem = round(sum(r["mem_rate"] for r in rows) / max(len(rows), 1), 4)
@@ -333,7 +355,12 @@ def _summarize_telemetry(
         "mean_executed_loops": mean_loops,
         "mem_read_rate": mean_mem,
         "effective_flops_per_token": effective_eval_flops_per_token(
-            cfg, variant, executed_loops=mean_loops, mem_rate=mean_mem
+            cfg,
+            variant,
+            executed_loops=mean_loops,
+            mem_rate=mean_mem,
+            arch=arch,
+            n_kv_heads=n_kv_heads,
         ),
     }
     if rows and "target_loops" in rows[0]:
@@ -472,20 +499,55 @@ def evaluate_orbit_memory_on_probes(
             "max_shallow_depth": max_shallow_depth,
             "probes_evaluated": len(items),
         },
-        "accounting": variant_memory_accounting(cfg, eff_variant),
+        "accounting": variant_memory_accounting(
+            cfg,
+            eff_variant,
+            arch=getattr(model, "arch", "legacy"),
+            n_kv_heads=getattr(model, "n_kv_heads", None),
+        ),
         "metrics": aggregate_probe_metrics(
             items, outcomes, max_shallow_depth=max_shallow_depth
         ),
         "loop_telemetry": {
-            "overall": _summarize_telemetry(telem_rows, cfg, eff_variant),
-            "shallow_in_dist": _summarize_telemetry(shallow_telem, cfg, eff_variant),
-            "deep_extrapolation": _summarize_telemetry(deep_telem, cfg, eff_variant),
+            "overall": _summarize_telemetry(
+                telem_rows,
+                cfg,
+                eff_variant,
+                arch=getattr(model, "arch", "legacy"),
+                n_kv_heads=getattr(model, "n_kv_heads", None),
+            ),
+            "shallow_in_dist": _summarize_telemetry(
+                shallow_telem,
+                cfg,
+                eff_variant,
+                arch=getattr(model, "arch", "legacy"),
+                n_kv_heads=getattr(model, "n_kv_heads", None),
+            ),
+            "deep_extrapolation": _summarize_telemetry(
+                deep_telem,
+                cfg,
+                eff_variant,
+                arch=getattr(model, "arch", "legacy"),
+                n_kv_heads=getattr(model, "n_kv_heads", None),
+            ),
             "by_depth": {
-                str(d): _summarize_telemetry(by_depth_telem[d], cfg, eff_variant)
+                str(d): _summarize_telemetry(
+                    by_depth_telem[d],
+                    cfg,
+                    eff_variant,
+                    arch=getattr(model, "arch", "legacy"),
+                    n_kv_heads=getattr(model, "n_kv_heads", None),
+                )
                 for d in sorted(by_depth_telem)
             },
             "by_type": {
-                t: _summarize_telemetry(by_type_telem[t], cfg, eff_variant)
+                t: _summarize_telemetry(
+                    by_type_telem[t],
+                    cfg,
+                    eff_variant,
+                    arch=getattr(model, "arch", "legacy"),
+                    n_kv_heads=getattr(model, "n_kv_heads", None),
+                )
                 for t in sorted(by_type_telem)
             },
         },
@@ -503,13 +565,15 @@ def _summarize_rag_slice(
     *,
     include_distractor: bool = False,
     include_retrieval: bool = False,
+    arch: str = "legacy",
+    n_kv_heads: int | None = None,
 ) -> dict[str, Any]:
     items = len(rows)
     correct = sum(1 for r in rows if r["correct"])
     tok_count = sum(int(r["target_token_count"]) for r in rows)
     nll_sum = sum(float(r["nll_sum"]) for r in rows)
     ci_low, ci_high = wilson_ci(correct, items)
-    telem = _summarize_telemetry(rows, cfg, variant)
+    telem = _summarize_telemetry(rows, cfg, variant, arch=arch, n_kv_heads=n_kv_heads)
     summary: dict[str, Any] = {
         "items": items,
         "correct": correct,
@@ -639,12 +703,16 @@ def score_loaded_model_on_rag_stress(
     if was_training:
         model.train()
 
+    m_arch = getattr(model, "arch", "legacy")
+    m_kv = getattr(model, "n_kv_heads", None)
     return {
         "wall_time_sec": round(time.perf_counter() - t0, 2),
         "bank_facts": len(bank_facts),
         "corpus_distractor_chunks": len(snippets),
         "items_evaluated": len(rows_all),
-        "overall": _summarize_rag_slice(rows_all, cfg, variant),
+        "overall": _summarize_rag_slice(
+            rows_all, cfg, variant, arch=m_arch, n_kv_heads=m_kv
+        ),
         "by_slice": {
             slice_name: _summarize_rag_slice(
                 slice_rows,
@@ -654,6 +722,8 @@ def score_loaded_model_on_rag_stress(
                 include_retrieval=(
                     slice_name in ("matched_unseen", "paraphrase_unseen")
                 ),
+                arch=m_arch,
+                n_kv_heads=m_kv,
             )
             for slice_name, slice_rows in by_slice.items()
         },
@@ -753,7 +823,12 @@ def evaluate_orbit_memory_on_rag_stress(
             "abstention_answer": abstention_answer,
             "retrieval_gate": retrieval_gate,
         },
-        "accounting": variant_memory_accounting(cfg, eff_variant),
+        "accounting": variant_memory_accounting(
+            cfg,
+            eff_variant,
+            arch=getattr(model, "arch", "legacy"),
+            n_kv_heads=getattr(model, "n_kv_heads", None),
+        ),
         **metrics,
         "note": (
             "Eval-only 3-slice Hard-RAG stress test (matched_unseen, paraphrase_unseen, "
@@ -763,14 +838,19 @@ def evaluate_orbit_memory_on_rag_stress(
 
 
 def _aggregate_reasoning_slice(
-    rows: list[dict[str, Any]], cfg: OrbitConfig, variant: str
+    rows: list[dict[str, Any]],
+    cfg: OrbitConfig,
+    variant: str,
+    *,
+    arch: str = "legacy",
+    n_kv_heads: int | None = None,
 ) -> dict[str, Any]:
     n = len(rows)
     correct = sum(1 for r in rows if r["correct"])
     tok_total = sum(r["target_token_count"] for r in rows)
     nll_total = sum(r["nll_sum"] for r in rows)
     ci_lo, ci_hi = wilson_ci(correct, n) if n else (0.0, 0.0)
-    telem = _summarize_telemetry(rows, cfg, variant)
+    telem = _summarize_telemetry(rows, cfg, variant, arch=arch, n_kv_heads=n_kv_heads)
     return {
         "items": n,
         "correct": correct,
@@ -850,13 +930,21 @@ def score_loaded_model_on_reasoning_suite(
         if was_training:
             model.train()
 
-    shallow_s = _aggregate_reasoning_slice(by_diff["shallow"], cfg, variant)
-    deep_s = _aggregate_reasoning_slice(by_diff["deep"], cfg, variant)
+    m_arch = getattr(model, "arch", "legacy")
+    m_kv = getattr(model, "n_kv_heads", None)
+    shallow_s = _aggregate_reasoning_slice(
+        by_diff["shallow"], cfg, variant, arch=m_arch, n_kv_heads=m_kv
+    )
+    deep_s = _aggregate_reasoning_slice(
+        by_diff["deep"], cfg, variant, arch=m_arch, n_kv_heads=m_kv
+    )
     return {
         "eval_only": True,
         "reasoning_seed": reasoning_seed,
         "wall_time_sec": round(time.perf_counter() - t0, 2),
-        "overall": _aggregate_reasoning_slice(all_rows, cfg, variant),
+        "overall": _aggregate_reasoning_slice(
+            all_rows, cfg, variant, arch=m_arch, n_kv_heads=m_kv
+        ),
         "shallow": shallow_s,
         "deep": deep_s,
         "deep_minus_shallow_loops": round(
@@ -866,7 +954,9 @@ def score_loaded_model_on_reasoning_suite(
             deep_s["mean_target_loops"] - shallow_s["mean_target_loops"], 4
         ),
         "by_task": {
-            task: _aggregate_reasoning_slice(rows, cfg, variant)
+            task: _aggregate_reasoning_slice(
+                rows, cfg, variant, arch=m_arch, n_kv_heads=m_kv
+            )
             for task, rows in sorted(by_task.items())
         },
     }
