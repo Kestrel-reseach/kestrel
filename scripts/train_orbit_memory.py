@@ -632,7 +632,7 @@ def run_orbit_memory_experiment(
                 loss = ce_loss + (lambda_mem * reg_scale) * stats["mem_reg"]
                 if halt_mode == "loss_gated":
                     loss = loss + halt_bce_weight * stats["halt_loss"]
-                else:
+                elif halt_mode == "linear":
                     loss = loss + (lambda_loop * reg_scale) * stats["loop_reg"]
             if not math_is_finite(float(loss.item())):
                 raise RuntimeError(
