@@ -34,6 +34,7 @@ for path in (WORKSPACE_ROOT / "kestrel-eval", REPO_ROOT):
 from kestrel.knowledge_store import Chunk  # noqa: E402
 from kestrel.orbit_core import OrbitConfig  # noqa: E402
 from kestrel.orbit_memory import (  # noqa: E402
+    ARCH_MODES,
     HALT_MODES,
     VARIANTS,
     FastMemoryIndex,
@@ -263,7 +264,12 @@ def _eval_prose_heldout(
         "mean_executed_loops": mean_loops,
         "mem_read_rate": mean_mem,
         "effective_flops_per_token": effective_eval_flops_per_token(
-            cfg, variant, executed_loops=mean_loops, mem_rate=mean_mem
+            cfg,
+            variant,
+            executed_loops=mean_loops,
+            mem_rate=mean_mem,
+            arch=getattr(model, "arch", "legacy"),
+            n_kv_heads=getattr(model, "n_kv_heads", None),
         ),
     }
 
@@ -342,7 +348,12 @@ def _eval_factual_qa(
         "mean_executed_loops": mean_loops,
         "mem_read_rate": mean_mem,
         "effective_flops_per_token": effective_eval_flops_per_token(
-            cfg, variant, executed_loops=mean_loops, mem_rate=mean_mem
+            cfg,
+            variant,
+            executed_loops=mean_loops,
+            mem_rate=mean_mem,
+            arch=getattr(model, "arch", "legacy"),
+            n_kv_heads=getattr(model, "n_kv_heads", None),
         ),
     }
 
@@ -353,11 +364,14 @@ def _validate_resume_checkpoint(
     *,
     variant: str,
     cfg: OrbitConfig,
+    arch: str = "legacy",
+    n_kv_heads: int | None = None,
 ) -> None:
     if not isinstance(ckpt, dict) or "model" not in ckpt:
         raise ValueError(f"Invalid checkpoint structure in {resume_path}")
     saved_cfg = ckpt.get("config")
     if saved_cfg is not None:
+        eff_kv = cfg.n_heads if n_kv_heads is None else int(n_kv_heads)
         expected = {
             "variant": variant,
             "vocab": cfg.vocab,
@@ -373,6 +387,18 @@ def _validate_resume_checkpoint(
                     f"Resume checkpoint {resume_path} mismatch on {key}: "
                     f"ckpt={saved_cfg.get(key)!r} vs cli={exp_val!r}"
                 )
+        ckpt_arch = str(saved_cfg.get("arch") or "legacy")
+        if ckpt_arch != arch:
+            raise ValueError(
+                f"Resume checkpoint {resume_path} mismatch on arch: "
+                f"ckpt={ckpt_arch!r} vs cli={arch!r}"
+            )
+        ckpt_kv = int(saved_cfg.get("n_kv_heads", cfg.n_heads))
+        if ckpt_kv != eff_kv:
+            raise ValueError(
+                f"Resume checkpoint {resume_path} mismatch on n_kv_heads: "
+                f"ckpt={ckpt_kv!r} vs cli={eff_kv!r}"
+            )
 
 
 def run_orbit_memory_experiment(
@@ -409,6 +435,9 @@ def run_orbit_memory_experiment(
     prompt_halt_weight: float = 0.0,
     deep_loop_prob: float = 0.5,
     gate_warmup_steps: int | None = None,
+    arch: str = "legacy",
+    n_kv_heads: int | None = None,
+    rope_theta: float = 10000.0,
     bf16: bool = False,
     fp16: bool = False,
     grad_checkpoint: bool = False,
@@ -434,6 +463,19 @@ def run_orbit_memory_experiment(
         raise ValueError(f"Unknown variant {variant!r}; expected {VARIANTS}")
     if halt_mode not in HALT_MODES:
         raise ValueError(f"Unknown halt_mode {halt_mode!r}; expected {HALT_MODES}")
+    if arch not in ARCH_MODES:
+        raise ValueError(f"Unknown arch {arch!r}; expected {ARCH_MODES}")
+    eff_n_kv_heads = n_heads if n_kv_heads is None else int(n_kv_heads)
+    if eff_n_kv_heads < 1 or n_heads % eff_n_kv_heads != 0:
+        raise ValueError(
+            f"n_kv_heads must divide n_heads={n_heads} and be >= 1, got {eff_n_kv_heads}"
+        )
+    if arch == "legacy" and eff_n_kv_heads != n_heads:
+        raise ValueError(
+            f"n_kv_heads={eff_n_kv_heads} requires --arch modern (got legacy)"
+        )
+    if rope_theta <= 0.0:
+        raise ValueError(f"rope_theta must be > 0, got {rope_theta}")
     if not (0.0 <= fact_fraction <= 1.0):
         raise ValueError(f"fact_fraction must be in [0, 1], got {fact_fraction}")
     if not (0.0 <= reasoning_fraction <= 1.0):
@@ -560,6 +602,9 @@ def run_orbit_memory_experiment(
             continue_weight=continue_weight,
             prompt_halt_weight=prompt_halt_weight,
             deep_loop_prob=deep_loop_prob,
+            arch=arch,
+            n_kv_heads=eff_n_kv_heads,
+            rope_theta=rope_theta,
         ).to(device)
         opt = torch.optim.AdamW(raw_model.parameters(), lr=learning_rate)
         use_fp16 = bool(fp16 and has_cuda)
@@ -572,7 +617,14 @@ def run_orbit_memory_experiment(
         history: list[dict[str, Any]] = []
         if resume is not None:
             ckpt = torch.load(resume, map_location="cpu", weights_only=False)
-            _validate_resume_checkpoint(ckpt, resume, variant=variant, cfg=cfg)
+            _validate_resume_checkpoint(
+                ckpt,
+                resume,
+                variant=variant,
+                cfg=cfg,
+                arch=arch,
+                n_kv_heads=eff_n_kv_heads,
+            )
             raw_model.load_state_dict(ckpt["model"], strict=True)
             if ckpt.get("optimizer") is not None:
                 opt.load_state_dict(ckpt["optimizer"])
@@ -696,6 +748,9 @@ def run_orbit_memory_experiment(
                             "seq_len": seq_len,
                             "halt_mode": halt_mode,
                             "halt_norm": bool(raw_model.halt_norm),
+                            "arch": arch,
+                            "n_kv_heads": eff_n_kv_heads,
+                            "rope_theta": rope_theta,
                         },
                     },
                     ckpt_path,
@@ -803,6 +858,9 @@ def run_orbit_memory_experiment(
                 "lambda_mem": lambda_mem,
                 "halt_mode": halt_mode,
                 "halt_norm": bool(raw_model.halt_norm),
+                "arch": arch,
+                "n_kv_heads": eff_n_kv_heads,
+                "rope_theta": rope_theta,
                 "halt_loss_eps": halt_loss_eps,
                 "halt_bce_weight": halt_bce_weight,
                 "continue_weight": continue_weight,
@@ -810,7 +868,9 @@ def run_orbit_memory_experiment(
                 "deep_loop_prob": deep_loop_prob,
                 "gate_warmup_steps": warmup_steps,
             },
-            "accounting": variant_memory_accounting(cfg, variant),
+            "accounting": variant_memory_accounting(
+                cfg, variant, arch=arch, n_kv_heads=eff_n_kv_heads
+            ),
             "history": history,
             "eval": {
                 "prose_heldout": prose_eval,
@@ -859,6 +919,9 @@ def main() -> None:
     parser.add_argument("--lambda-loop", type=float, default=0.003)
     parser.add_argument("--lambda-mem", type=float, default=0.0008)
     parser.add_argument("--halt-mode", default="linear", choices=HALT_MODES)
+    parser.add_argument("--arch", default="legacy", choices=ARCH_MODES)
+    parser.add_argument("--n-kv-heads", type=int, default=None)
+    parser.add_argument("--rope-theta", type=float, default=10000.0)
     parser.add_argument("--halt-loss-eps", type=float, default=0.02)
     parser.add_argument("--halt-bce-weight", type=float, default=0.5)
     parser.add_argument("--continue-weight", type=float, default=1.0)
@@ -902,6 +965,9 @@ def main() -> None:
         lambda_loop=args.lambda_loop,
         lambda_mem=args.lambda_mem,
         halt_mode=args.halt_mode,
+        arch=args.arch,
+        n_kv_heads=args.n_kv_heads,
+        rope_theta=args.rope_theta,
         halt_loss_eps=args.halt_loss_eps,
         halt_bce_weight=args.halt_bce_weight,
         continue_weight=args.continue_weight,

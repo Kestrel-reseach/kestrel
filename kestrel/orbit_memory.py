@@ -33,6 +33,7 @@ from kestrel.orbit_probes import assert_not_locked_path, encode_probe_pair
 
 VARIANTS = ("O2", "B1_retrieval", "Orbit_Memory")
 HALT_MODES = ("linear", "loss_gated", "fixed")
+ARCH_MODES = ("legacy", "modern")
 
 _SYLLABLES_A = (
     "Vel",
@@ -466,12 +467,65 @@ def memory_adapter_params(cfg: OrbitConfig, *, max_mem_len: int = 64) -> int:
     )
 
 
-def variant_memory_accounting(cfg: OrbitConfig, variant: str) -> dict[str, Any]:
+def _resolve_arch_and_kv_heads(
+    cfg: OrbitConfig, arch: str, n_kv_heads: int | None
+) -> tuple[str, int]:
+    if arch not in ARCH_MODES:
+        raise ValueError(f"Unknown arch {arch!r}; expected {ARCH_MODES}")
+    eff_kv = cfg.n_heads if n_kv_heads is None else int(n_kv_heads)
+    if eff_kv < 1 or cfg.n_heads % eff_kv != 0:
+        raise ValueError(
+            f"n_kv_heads must divide n_heads={cfg.n_heads} and be >= 1, got {eff_kv}"
+        )
+    if arch == "legacy" and eff_kv != cfg.n_heads:
+        raise ValueError(
+            f"n_kv_heads={eff_kv} requires arch='modern' (got arch='legacy' with n_heads={cfg.n_heads})"
+        )
+    if arch == "modern" and (cfg.d_model // cfg.n_heads) % 2 != 0:
+        raise ValueError(
+            f"RoPE requires even head_dim, got d_model={cfg.d_model}, n_heads={cfg.n_heads}"
+        )
+    return arch, eff_kv
+
+
+def _modern_block_params(cfg: OrbitConfig, n_kv_heads: int) -> int:
+    head_dim = cfg.d_model // cfg.n_heads
+    kv_dim = n_kv_heads * head_dim
+    # RMSNorm (2) + Q/K/V/O (bias=False) + SwiGLU gate/up/down (bias=False)
+    attn = 2 * cfg.d_model * cfg.d_model + 2 * cfg.d_model * kv_dim
+    ffn = 3 * cfg.d_model * cfg.d_ff
+    return 2 * cfg.d_model + attn + ffn
+
+
+def _modern_memory_adapter_params(cfg: OrbitConfig, max_mem_len: int = 64) -> int:
+    # RMSNorm ln_q/ln_m + MultiheadAttention (bias=True) + scale + mem_pos
+    return (
+        2 * cfg.d_model
+        + 4 * (cfg.d_model * cfg.d_model + cfg.d_model)
+        + 1
+        + max_mem_len * cfg.d_model
+    )
+
+
+def variant_memory_accounting(
+    cfg: OrbitConfig,
+    variant: str,
+    *,
+    arch: str = "legacy",
+    n_kv_heads: int | None = None,
+) -> dict[str, Any]:
     """Compute exact unique params and nominal block FLOPs per token for Phase 2 arms."""
     if variant not in VARIANTS:
         raise ValueError(f"Unknown Phase 2 variant {variant!r}; expected {VARIANTS}")
-    embed = cfg.vocab * cfg.d_model + cfg.max_seq * cfg.d_model
-    per_block = block_params(cfg)
+    eff_arch, eff_kv = _resolve_arch_and_kv_heads(cfg, arch, n_kv_heads)
+    if eff_arch == "modern":
+        embed = cfg.vocab * cfg.d_model + cfg.d_model  # tied embed/head + final RMSNorm
+        per_block = _modern_block_params(cfg, eff_kv)
+        adapter_base = _modern_memory_adapter_params(cfg)
+    else:
+        embed = cfg.vocab * cfg.d_model + cfg.max_seq * cfg.d_model
+        per_block = block_params(cfg)
+        adapter_base = memory_adapter_params(cfg)
     if variant == "O2":
         n_other = cfg.n_layers_total - cfg.loop_count
         uniq_blocks = max(1, n_other // 2) + max(0, n_other - max(1, n_other // 2)) + 1
@@ -479,19 +533,21 @@ def variant_memory_accounting(cfg: OrbitConfig, variant: str) -> dict[str, Any]:
         max_exec = cfg.n_layers_total
     elif variant == "B1_retrieval":
         uniq_blocks = b1_plain_layers(cfg)
-        mem_params = memory_adapter_params(cfg)
+        mem_params = adapter_base
         max_exec = uniq_blocks
     else:  # Orbit_Memory
         n_other = cfg.n_layers_total - cfg.loop_count
         uniq_blocks = max(1, n_other // 2) + max(0, n_other - max(1, n_other // 2)) + 1
         # MemoryCrossAttn + mem_gate + halt_gate linear heads
-        mem_params = memory_adapter_params(cfg) + 2 * (cfg.d_model + 1)
+        mem_params = adapter_base + 2 * (cfg.d_model + 1)
         max_exec = cfg.n_layers_total
 
     unique_params = embed + uniq_blocks * per_block + mem_params
     nominal_flops_per_token = 2 * (max_exec * per_block + mem_params)
     return {
         "variant": variant,
+        "arch": eff_arch,
+        "n_kv_heads": eff_kv,
         "unique_params": unique_params,
         "unique_blocks": uniq_blocks,
         "max_executed_blocks": max_exec,
@@ -590,12 +646,18 @@ def build_orbit_memory_model(
     continue_weight: float = 1.0,
     prompt_halt_weight: float = 0.0,
     deep_loop_prob: float = 0.5,
+    arch: str = "legacy",
+    n_kv_heads: int | None = None,
+    rope_theta: float = 10000.0,
 ) -> Any:
     """Construct one of the 3 Phase 2 models (O2, B1_retrieval, Orbit_Memory)."""
     if variant not in VARIANTS:
         raise ValueError(f"Unknown Phase 2 variant {variant!r}; expected {VARIANTS}")
     if halt_mode not in HALT_MODES:
         raise ValueError(f"Unknown halt_mode {halt_mode!r}; expected {HALT_MODES}")
+    eff_arch, eff_n_kv_heads = _resolve_arch_and_kv_heads(cfg, arch, n_kv_heads)
+    if rope_theta <= 0.0:
+        raise ValueError(f"rope_theta must be > 0, got {rope_theta}")
     if halt_loss_eps < 0.0:
         raise ValueError(f"halt_loss_eps must be >= 0, got {halt_loss_eps}")
     if continue_weight <= 0.0:
@@ -609,6 +671,46 @@ def build_orbit_memory_model(
     import torch.nn as nn
     import torch.nn.functional as F
     from torch.utils.checkpoint import checkpoint as grad_checkpoint
+
+    head_dim = cfg.d_model // cfg.n_heads
+    n_kv_rep = cfg.n_heads // eff_n_kv_heads
+
+    class RMSNorm(nn.Module):
+        def __init__(self, dim: int, eps: float = 1e-6) -> None:
+            super().__init__()
+            self.eps = eps
+            self.weight = nn.Parameter(torch.ones(dim))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            xf = x.float()
+            out = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            return (out * self.weight.float()).to(x.dtype)
+
+    def _build_rope_cos_sin(
+        seq_len: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        inv_freq = 1.0 / (
+            rope_theta
+            ** (
+                torch.arange(0, head_dim, 2, device=device, dtype=torch.float32)
+                / head_dim
+            )
+        )
+        pos = torch.arange(seq_len, device=device, dtype=torch.float32)
+        freqs = torch.outer(pos, inv_freq)
+        return freqs.cos(), freqs.sin()
+
+    def _apply_rope(
+        x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        # x: (B, H, T, D), cos/sin: (T, D/2)
+        xf = x.float()
+        x1 = xf[..., ::2]
+        x2 = xf[..., 1::2]
+        c = cos[None, None, :, :]
+        s = sin[None, None, :, :]
+        out = torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1).flatten(-2)
+        return out.to(x.dtype)
 
     class CausalSelfAttnBlock(nn.Module):
         def __init__(self) -> None:
@@ -635,13 +737,62 @@ def build_orbit_memory_model(
             x = x + a
             return x + self.mlp(self.ln2(x))
 
+    class ModernCausalSelfAttnBlock(nn.Module):
+        """Llama/Qwen-style block: RMSNorm + RoPE + GQA + SwiGLU FFN."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            kv_dim = eff_n_kv_heads * head_dim
+            self.ln1 = RMSNorm(cfg.d_model)
+            self.q_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+            self.k_proj = nn.Linear(cfg.d_model, kv_dim, bias=False)
+            self.v_proj = nn.Linear(cfg.d_model, kv_dim, bias=False)
+            self.o_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+            self.ln2 = RMSNorm(cfg.d_model)
+            self.gate_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
+            self.up_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
+            self.down_proj = nn.Linear(cfg.d_ff, cfg.d_model, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            bsz, seq_len, _ = x.shape
+            h = self.ln1(x)
+            q = self.q_proj(h).view(bsz, seq_len, cfg.n_heads, head_dim).transpose(1, 2)
+            k = (
+                self.k_proj(h)
+                .view(bsz, seq_len, eff_n_kv_heads, head_dim)
+                .transpose(1, 2)
+            )
+            v = (
+                self.v_proj(h)
+                .view(bsz, seq_len, eff_n_kv_heads, head_dim)
+                .transpose(1, 2)
+            )
+            cos, sin = _build_rope_cos_sin(seq_len, x.device)
+            q = _apply_rope(q, cos, sin)
+            k = _apply_rope(k, cos, sin)
+            if n_kv_rep > 1:
+                k = k.repeat_interleave(n_kv_rep, dim=1)
+                v = v.repeat_interleave(n_kv_rep, dim=1)
+            attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            attn_out = (
+                attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, cfg.d_model)
+            )
+            x = x + self.o_proj(attn_out)
+            h2 = self.ln2(x)
+            return x + self.down_proj(F.silu(self.gate_proj(h2)) * self.up_proj(h2))
+
+    block_cls = (
+        ModernCausalSelfAttnBlock if eff_arch == "modern" else CausalSelfAttnBlock
+    )
+    norm_cls = RMSNorm if eff_arch == "modern" else nn.LayerNorm
+
     class MemoryCrossAttn(nn.Module):
         """Token-causal cross-attention over retrieved memory token embeddings."""
 
         def __init__(self, max_mem_len: int = 64) -> None:
             super().__init__()
-            self.ln_q = nn.LayerNorm(cfg.d_model)
-            self.ln_m = nn.LayerNorm(cfg.d_model)
+            self.ln_q = norm_cls(cfg.d_model)
+            self.ln_m = norm_cls(cfg.d_model)
             self.mem_pos = nn.Embedding(max_mem_len, cfg.d_model)
             nn.init.normal_(self.mem_pos.weight, std=0.02)
             self.cross = nn.MultiheadAttention(
@@ -660,6 +811,9 @@ def build_orbit_memory_model(
         def __init__(self) -> None:
             super().__init__()
             self.variant = variant
+            self.arch = eff_arch
+            self.n_kv_heads = eff_n_kv_heads
+            self.rope_theta = rope_theta
             self.halt_threshold = halt_threshold
             self.mem_threshold = mem_threshold
             self.use_checkpoint = use_checkpoint
@@ -672,25 +826,24 @@ def build_orbit_memory_model(
             self.prompt_halt_weight = prompt_halt_weight
             self.deep_loop_prob = deep_loop_prob
             self.embed = nn.Embedding(cfg.vocab, cfg.d_model)
-            self.pos = nn.Embedding(cfg.max_seq, cfg.d_model)
             nn.init.normal_(self.embed.weight, std=0.02)
-            nn.init.normal_(self.pos.weight, std=0.02)
+            if eff_arch == "legacy":
+                self.pos: nn.Embedding | None = nn.Embedding(cfg.max_seq, cfg.d_model)
+                nn.init.normal_(self.pos.weight, std=0.02)
+            else:
+                self.pos = None
 
             if variant == "B1_retrieval":
                 n_plain = b1_plain_layers(cfg)
-                self.blocks = nn.ModuleList(
-                    CausalSelfAttnBlock() for _ in range(n_plain)
-                )
+                self.blocks = nn.ModuleList(block_cls() for _ in range(n_plain))
                 self.mem_attn = MemoryCrossAttn()
             else:
                 n_other = cfg.n_layers_total - cfg.loop_count
                 n_pre = max(1, n_other // 2)
                 n_coda = max(0, n_other - n_pre)
-                self.prelude = nn.ModuleList(
-                    CausalSelfAttnBlock() for _ in range(n_pre)
-                )
-                self.core = CausalSelfAttnBlock()
-                self.coda = nn.ModuleList(CausalSelfAttnBlock() for _ in range(n_coda))
+                self.prelude = nn.ModuleList(block_cls() for _ in range(n_pre))
+                self.core = block_cls()
+                self.coda = nn.ModuleList(block_cls() for _ in range(n_coda))
                 if variant == "Orbit_Memory":
                     self.mem_attn = MemoryCrossAttn()
                     self.mem_gate = nn.Linear(cfg.d_model, 1)
@@ -706,7 +859,7 @@ def build_orbit_memory_model(
                         for param in self.halt_gate.parameters():
                             param.requires_grad_(False)
 
-            self.ln_f = nn.LayerNorm(cfg.d_model)
+            self.ln_f = norm_cls(cfg.d_model)
             self.head = nn.Linear(cfg.d_model, cfg.vocab, bias=False)
             self.head.weight = self.embed.weight
 
@@ -737,8 +890,11 @@ def build_orbit_memory_model(
             mem_idx: torch.Tensor | None = None,
             targets: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, dict[str, Any]]:
-            pos_ids = torch.arange(idx.shape[1], device=idx.device)
-            x = self.embed(idx) + self.pos(pos_ids)[None, :, :]
+            if self.pos is not None:
+                pos_ids = torch.arange(idx.shape[1], device=idx.device)
+                x = self.embed(idx) + self.pos(pos_ids)[None, :, :]
+            else:
+                x = self.embed(idx)
             stats: dict[str, Any] = {}
 
             if self.variant == "B1_retrieval":
@@ -1060,11 +1216,20 @@ def effective_eval_flops_per_token(
     *,
     executed_loops: float,
     mem_rate: float,
+    arch: str = "legacy",
+    n_kv_heads: int | None = None,
 ) -> float:
     """Estimate actual inference FLOPs/token from executed loops and memory read rate."""
+    eff_arch, eff_kv = _resolve_arch_and_kv_heads(cfg, arch, n_kv_heads)
+    if eff_arch == "modern":
+        per_block = _modern_block_params(cfg, eff_kv)
+        adapter_base = _modern_memory_adapter_params(cfg)
+    else:
+        per_block = block_params(cfg)
+        adapter_base = memory_adapter_params(cfg)
     if variant == "B1_retrieval":
         n_blocks = float(b1_plain_layers(cfg))
-        mem_flops = 2.0 * memory_adapter_params(cfg)
+        mem_flops = 2.0 * adapter_base
     elif variant == "O2":
         n_other = cfg.n_layers_total - cfg.loop_count
         n_blocks = float(n_other) + executed_loops
@@ -1072,8 +1237,8 @@ def effective_eval_flops_per_token(
     else:
         n_other = cfg.n_layers_total - cfg.loop_count
         n_blocks = float(n_other) + executed_loops
-        mem_flops = 2.0 * memory_adapter_params(cfg) * (executed_loops * mem_rate)
-    return round(2.0 * float(block_params(cfg)) * n_blocks + mem_flops, 2)
+        mem_flops = 2.0 * adapter_base * (executed_loops * mem_rate)
+    return round(2.0 * float(per_block) * n_blocks + mem_flops, 2)
 
 
 def math_is_finite(val: float) -> bool:
