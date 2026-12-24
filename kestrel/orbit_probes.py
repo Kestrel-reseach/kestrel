@@ -20,6 +20,7 @@ from kestrel.orbit_core import OrbitConfig, b1_plain_layers
 _INT_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_.\-+])(?<!\d,)-?\d+(?!(?:\.\d|,\d|[A-Za-z0-9_\-+]))"
 )
+_EXPR_PATTERN = re.compile(r"[=()%*/+]|\s-\s")
 
 
 def assert_not_locked_path(path: Path) -> None:
@@ -63,12 +64,15 @@ def extract_probe_answer(generated: str) -> str:
     """Extract the first standalone signed integer from the first non-empty line.
 
     Rejects digits glued to variable names, hyphens, decimals, or comma-grouped
-    numbers (e.g. ``x5``, ``18-30``, ``42.5``, ``1,000``).
+    numbers (e.g. ``x5``, ``18-30``, ``42.5``, ``1,000``), as well as unfinished
+    equations or arithmetic expressions (e.g. ``x10 = x5 + 10``, ``15) % 0``).
     """
     stripped = generated.strip()
     if not stripped:
         return ""
     first_line = stripped.splitlines()[0]
+    if _EXPR_PATTERN.search(first_line) is not None:
+        return ""
     match = _INT_PATTERN.search(first_line)
     return match.group(0) if match is not None else ""
 
