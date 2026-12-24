@@ -47,6 +47,17 @@ def test_extract_probe_answer_rejects_glued_and_noisy_tokens() -> None:
     assert extract_probe_answer("36a") == ""
     assert extract_probe_answer("1,000") == ""
     assert extract_probe_answer("foo12bar") == ""
+    # Real equation/expression leaks observed in 100M/P1 raw probe outputs.
+    assert extract_probe_answer("x10 = x5 + 10") == ""
+    assert extract_probe_answer("x2 = x1 + 0") == ""
+    assert extract_probe_answer("x1 = x1 - 5") == ""
+    assert extract_probe_answer("(x1 = x10 - 5") == ""
+    assert extract_probe_answer("15) % 0") == ""
+    assert extract_probe_answer("((19 * 10) % 97 + 19) %") == ""
+    assert extract_probe_answer("((((1 - 1) % 97 + 15") == ""
+    assert extract_probe_answer("The x2 is x2 + 5") == ""
+    assert extract_probe_answer("The x7 + 5") == ""
+    assert extract_probe_answer("The x9 + 4") == ""
 
 
 def test_encode_probe_pair_alignment_fallback_and_max_seq() -> None:
