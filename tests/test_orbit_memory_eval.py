@@ -989,3 +989,85 @@ def test_modern_backbone_accounting_forward_backward_and_reload(
             arch="modern",
             n_kv_heads=4,
         )
+
+
+def test_sft_preserves_modern_backbone_config_and_reloads(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    from scripts.eval_orbit_memory import load_orbit_memory_checkpoint
+    from scripts.sft_orbit_memory import run_orbit_memory_sft
+
+    cfg = OrbitConfig(
+        vocab=32,
+        d_model=32,
+        d_ff=48,
+        n_layers_total=6,
+        n_heads=4,
+        max_seq=16,
+        loop_count=2,
+    )
+    model = build_orbit_memory_model(
+        cfg,
+        "B1_retrieval",
+        arch="modern",
+        n_kv_heads=2,
+        rope_theta=50000.0,
+    )
+    tok = Tokenizer(
+        WordLevel(vocab={f"t{i}": i for i in range(cfg.vocab)}, unk_token="t0")
+    )
+    tok.pre_tokenizer = Whitespace()
+    tok_path = tmp_path / "tok.json"
+    tok.save(str(tok_path))
+
+    base_ckpt = tmp_path / "modern_base.pt"
+    torch.save(
+        {
+            "step": 4,
+            "model": model.state_dict(),
+            "config": {
+                "variant": "B1_retrieval",
+                "vocab": cfg.vocab,
+                "d_model": cfg.d_model,
+                "d_ff": cfg.d_ff,
+                "n_layers": cfg.n_layers_total,
+                "n_heads": cfg.n_heads,
+                "loop_count": cfg.loop_count,
+                "seq_len": cfg.max_seq,
+                "arch": "modern",
+                "n_kv_heads": 2,
+                "rope_theta": 50000.0,
+            },
+        },
+        base_ckpt,
+    )
+
+    out_dir = tmp_path / "sft_out"
+    summary = run_orbit_memory_sft(
+        ckpt_path=base_ckpt,
+        bpe_tokenizer=tok_path,
+        out_dir=out_dir,
+        steps=1,
+        batch_size=1,
+        seq_len=16,
+        mem_len=4,
+        synthetic_facts=2,
+        synthetic_abstentions=1,
+        log_every=1,
+    )
+    assert summary["config"]["arch"] == "modern"
+    assert summary["config"]["n_kv_heads"] == 2
+    assert summary["config"]["rope_theta"] == 50000.0
+
+    reloaded, _, _, eff_var, step, _, _ = load_orbit_memory_checkpoint(
+        ckpt_path=out_dir / "ckpt_sft.pt",
+        tokenizer_path=tok_path,
+    )
+    assert eff_var == "B1_retrieval"
+    assert step == 5
+    assert reloaded.arch == "modern"
+    assert reloaded.n_kv_heads == 2
+    assert reloaded.rope_theta == 50000.0
