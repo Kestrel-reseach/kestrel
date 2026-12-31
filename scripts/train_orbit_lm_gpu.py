@@ -201,6 +201,7 @@ def run_gpu_training(
     warmup_bench_steps: int,
     peak_tflops: float | None,
     resume_path: Path | None,
+    stop_at_step: int | None = None,
 ) -> dict[str, Any]:
     import torch
     import torch.distributed as dist
@@ -208,6 +209,8 @@ def run_gpu_training(
 
     if steps < 1 or batch_size < 1 or grad_accum < 1:
         raise ValueError("steps, batch_size, and grad_accum must be >= 1")
+    if stop_at_step is not None and (stop_at_step < 1 or stop_at_step > steps):
+        raise ValueError(f"stop_at_step={stop_at_step} must be in [1, steps={steps}]")
     if dtype_name not in ("fp16", "bf16", "fp32"):
         raise ValueError(f"Unsupported dtype: {dtype_name}")
 
@@ -339,9 +342,14 @@ def run_gpu_training(
         t_start = time.perf_counter()
         t_bench_start: float | None = None
         bench_tokens = 0
+        end_step = steps if stop_at_step is None else stop_at_step
+        if end_step < start_step:
+            raise ValueError(
+                f"stop_at_step={end_step} is earlier than resumed start_step={start_step}"
+            )
         final_step = start_step - 1
 
-        for step in range(start_step, steps + 1):
+        for step in range(start_step, end_step + 1):
             cur_lr = cosine_lr_schedule(
                 step - 1,
                 max_steps=steps,
@@ -407,7 +415,7 @@ def run_gpu_training(
                 bench_tokens += tokens_per_step
 
             if is_main and (
-                step == start_step or step % log_every == 0 or step == steps
+                step == start_step or step % log_every == 0 or step == end_step
             ):
                 elapsed = time.perf_counter() - t_start
                 session_tok = (step - start_step + 1) * tokens_per_step
@@ -428,7 +436,7 @@ def run_gpu_training(
                 is_main
                 and heldout_streams
                 and eval_every > 0
-                and (step % eval_every == 0 or step == steps)
+                and (step % eval_every == 0 or step == end_step)
             ):
                 ev = _run_heldout_eval()
                 eval_history.append(
@@ -436,7 +444,12 @@ def run_gpu_training(
                 )
                 LOGGER.info("[eval step=%d] %s", step, ev)
 
-            if is_main and ckpt_every > 0 and step % ckpt_every == 0 and step != steps:
+            if (
+                is_main
+                and ckpt_every > 0
+                and step % ckpt_every == 0
+                and step != end_step
+            ):
                 save_lm_checkpoint(
                     out_dir,
                     filename="ckpt_latest.pt",
@@ -510,6 +523,7 @@ def run_gpu_training(
                 "tokens_per_step": tokens_per_step,
                 "seed": seed,
                 "steps_target": steps,
+                "stop_at_step": end_step,
                 "start_step": start_step,
                 "final_step": final_step,
                 "tokens_seen": tokens_seen,
@@ -600,6 +614,12 @@ def main() -> None:
         help="Optional assumed hardware dense peak TFLOPS for implied MFU reporting (e.g. 130 for 2xT4)",
     )
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument(
+        "--stop-at-step",
+        type=int,
+        default=None,
+        help="Optional early stop step (<= --steps) keeping --steps for the cosine LR curve",
+    )
     args = parser.parse_args()
 
     heldout_specs = [_parse_heldout_spec(raw) for raw in args.heldout]
@@ -631,6 +651,7 @@ def main() -> None:
         warmup_bench_steps=args.warmup_bench_steps,
         peak_tflops=args.peak_tflops,
         resume_path=args.resume,
+        stop_at_step=args.stop_at_step,
     )
 
 
