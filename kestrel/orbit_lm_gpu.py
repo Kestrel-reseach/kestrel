@@ -356,6 +356,8 @@ def build_modern_lm_model(cfg: OrbitLMConfig, *, grad_checkpoint: bool = False) 
             self.weight = nn.Parameter(torch.ones(dim))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if hasattr(F, "rms_norm"):
+                return F.rms_norm(x, (x.shape[-1],), self.weight.to(x.dtype), self.eps)
             xf = x.float()
             out = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
             return (out * self.weight.float()).to(x.dtype)
@@ -363,13 +365,21 @@ def build_modern_lm_model(cfg: OrbitLMConfig, *, grad_checkpoint: bool = False) 
     def _apply_rope(
         x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> torch.Tensor:
-        xf = x.float()
-        x1 = xf[..., ::2]
-        x2 = xf[..., 1::2]
-        c = cos[None, None, : xf.shape[2], :]
-        s = sin[None, None, : xf.shape[2], :]
-        out = torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1).flatten(-2)
-        return out.to(x.dtype)
+        # Match q/k dtype (inside autocast, Embedding output is fp32 while Linear output is fp16/bf16).
+        c = cos[None, None, : x.shape[2], :].to(x.dtype)
+        s = sin[None, None, : x.shape[2], :].to(x.dtype)
+        x1 = x[..., ::2]
+        x2 = x[..., 1::2]
+        return torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1).flatten(-2)
+
+    import inspect
+
+    try:
+        has_native_gqa = (
+            "enable_gqa" in inspect.signature(F.scaled_dot_product_attention).parameters
+        )
+    except (TypeError, ValueError):
+        has_native_gqa = False
 
     class ModernBlock(nn.Module):
         def __init__(self) -> None:
@@ -402,10 +412,15 @@ def build_modern_lm_model(cfg: OrbitLMConfig, *, grad_checkpoint: bool = False) 
             )
             q = _apply_rope(q, cos, sin)
             k = _apply_rope(k, cos, sin)
-            if n_kv_rep > 1:
-                k = k.repeat_interleave(n_kv_rep, dim=1)
-                v = v.repeat_interleave(n_kv_rep, dim=1)
-            attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            if n_kv_rep > 1 and has_native_gqa:
+                attn_out = F.scaled_dot_product_attention(
+                    q, k, v, is_causal=True, enable_gqa=True
+                )
+            else:
+                if n_kv_rep > 1:
+                    k = k.repeat_interleave(n_kv_rep, dim=1)
+                    v = v.repeat_interleave(n_kv_rep, dim=1)
+                attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
             attn_out = (
                 attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, cfg.d_model)
             )
@@ -465,9 +480,9 @@ def build_modern_lm_model(cfg: OrbitLMConfig, *, grad_checkpoint: bool = False) 
                 raise ValueError(
                     f"Input seq_len={seq_len} exceeds model max_seq={self.cfg.max_seq}"
                 )
+            x = self.embed(idx)
             cos = self.rope_cos[:seq_len]
             sin = self.rope_sin[:seq_len]
-            x = self.embed(idx)
             for block in self.pre:
                 x = self._run_block(block, x, cos, sin)
             for _ in range(self.cfg.loop_count):
@@ -483,7 +498,7 @@ def build_modern_lm_model(cfg: OrbitLMConfig, *, grad_checkpoint: bool = False) 
             loss = None
             if targets is not None:
                 loss = F.cross_entropy(
-                    logits.float().reshape(-1, self.cfg.vocab),
+                    logits.reshape(-1, self.cfg.vocab),
                     targets.reshape(-1),
                 )
             return logits, loss
