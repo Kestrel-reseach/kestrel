@@ -201,6 +201,7 @@ def run_gpu_training(
     warmup_bench_steps: int,
     peak_tflops: float | None,
     resume_path: Path | None,
+    init_from_path: Path | None = None,
     stop_at_step: int | None = None,
 ) -> dict[str, Any]:
     import torch
@@ -209,6 +210,8 @@ def run_gpu_training(
 
     if steps < 1 or batch_size < 1 or grad_accum < 1:
         raise ValueError("steps, batch_size, and grad_accum must be >= 1")
+    if resume_path is not None and init_from_path is not None:
+        raise ValueError("Specify at most one of --resume or --init-from")
     if stop_at_step is not None and (stop_at_step < 1 or stop_at_step > steps):
         raise ValueError(f"stop_at_step={stop_at_step} must be in [1, steps={steps}]")
     if dtype_name not in ("fp16", "bf16", "fp32"):
@@ -260,6 +263,8 @@ def run_gpu_training(
 
         start_step = 1
         tokens_seen = 0
+        init_from_step: int | None = None
+        init_from_tokens_seen: int | None = None
         if resume_path is not None:
             ckpt = load_lm_checkpoint(resume_path, expected_cfg=cfg)
             raw_model.load_state_dict(ckpt["model"])
@@ -274,6 +279,21 @@ def run_gpu_training(
                     resume_path,
                     start_step,
                     tokens_seen,
+                )
+        elif init_from_path is not None:
+            # Continued pretraining: load model weights only, reset optimizer/LR/cursor.
+            ckpt = load_lm_checkpoint(init_from_path, expected_cfg=cfg)
+            raw_model.load_state_dict(ckpt["model"])
+            init_from_step = int(ckpt.get("step", 0))
+            init_from_tokens_seen = int(ckpt.get("tokens_seen", 0))
+            tokens_seen = init_from_tokens_seen
+            if is_main:
+                LOGGER.info(
+                    "Initialized weights from %s (prev_step=%d, prev_tokens_seen=%d; "
+                    "fresh optimizer/LR/cursor at step=1)",
+                    init_from_path,
+                    init_from_step,
+                    init_from_tokens_seen,
                 )
 
         model: Any = raw_model
@@ -548,6 +568,9 @@ def run_gpu_training(
                     "heldout": {n: str(p) for n, p in heldout_specs},
                 },
                 "resumed_from": str(resume_path) if resume_path else None,
+                "init_from": str(init_from_path) if init_from_path else None,
+                "init_from_step": init_from_step,
+                "init_from_tokens_seen": init_from_tokens_seen,
                 "checkpoint": ckpt_meta,
                 "history": history,
                 "eval_history": eval_history,
@@ -615,6 +638,12 @@ def main() -> None:
     )
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument(
+        "--init-from",
+        type=Path,
+        default=None,
+        help="Continued pretraining: load model weights only (fresh optimizer/LR/cursor, cumulative tokens_seen)",
+    )
+    parser.add_argument(
         "--stop-at-step",
         type=int,
         default=None,
@@ -651,6 +680,7 @@ def main() -> None:
         warmup_bench_steps=args.warmup_bench_steps,
         peak_tflops=args.peak_tflops,
         resume_path=args.resume,
+        init_from_path=args.init_from,
         stop_at_step=args.stop_at_step,
     )
 
