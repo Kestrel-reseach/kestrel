@@ -32,15 +32,15 @@ def _write_uint16(path: Path, values: np.ndarray) -> None:
 
 
 def _build_tiny_byte_tokenizer(path: Path, vocab_size: int = 256) -> Path:
-    vocab = {f"t{i}": i for i in range(vocab_size)}
-    # Include ASCII printable characters + newline + digits for real probe/reasoning strings.
+    # Assign unique IDs per character first so unk_token (" ") never collides with t{i}.
     chars = (
         "\n !\"#$%&'()*+,-./0123456789:;<=>?@"
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`"
         "abcdefghijklmnopqrstuvwxyz{|}~"
     )
-    for idx, ch in enumerate(chars):
-        vocab[ch] = idx
+    vocab = {ch: idx for idx, ch in enumerate(chars)}
+    for idx in range(len(chars), vocab_size):
+        vocab[f"t{idx}"] = idx
     tok = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab=vocab, unk_token=" "))
     tok.pre_tokenizer = tokenizers.pre_tokenizers.Split("", behavior="isolated")
     tok.save(str(path))
