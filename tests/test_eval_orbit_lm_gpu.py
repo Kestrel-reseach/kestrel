@@ -16,13 +16,17 @@ if str(REPO_ROOT) not in sys.path:
 torch = pytest.importorskip("torch")
 tokenizers = pytest.importorskip("tokenizers")
 
+from kestrel.knowledge_store import Chunk  # noqa: E402
 from kestrel.orbit_lm_gpu import build_preset_config, cosine_lr_schedule  # noqa: E402
 from scripts.eval_orbit_lm_gpu import (  # noqa: E402
+    _format_inline_rag_prompt,
     _greedy_or_sample_generate,
     eval_domains,
     eval_probes,
+    eval_rag_stress,
     eval_reasoning,
     load_orbit_lm_checkpoint,
+    run_rag_chat,
 )
 from scripts.train_orbit_lm_gpu import run_gpu_training  # noqa: E402
 
@@ -242,3 +246,133 @@ def test_eval_orbit_lm_gpu_all_modes_and_guards(tmp_path: Path) -> None:
         build_preset_config("tiny", loop_count=2, max_seq=128).config_hash
         == cfg.config_hash
     )
+
+
+def test_eval_orbit_lm_gpu_inline_rag_stress_and_chat(tmp_path: Path) -> None:
+    # Exact prompt formatting matches sft_orbit_lm_gpu.py (no double 'Question:').
+    hit_chunk = Chunk(chunk_id="f1", text="Alpha-1 code is 42.", source="hard_matched")
+    miss_chunk = Chunk(
+        chunk_id="no_match", text="No matching memory record found.", source="miss"
+    )
+    assert (
+        _format_inline_rag_prompt(hit_chunk, "Question: What is Alpha-1 code?")
+        == "Context: Alpha-1 code is 42.\nQuestion: What is Alpha-1 code?"
+    )
+    assert (
+        _format_inline_rag_prompt(hit_chunk, "What is Alpha-1 code?")
+        == "Context: Alpha-1 code is 42.\nQuestion: What is Alpha-1 code?"
+    )
+    assert (
+        _format_inline_rag_prompt(miss_chunk, "Question: What is Beta-2 code?")
+        == "Context: (no matching record)\nQuestion: What is Beta-2 code?"
+    )
+
+    tok_path = _build_tiny_byte_tokenizer(tmp_path / "tok_rag.json", vocab_size=256)
+    ckpt_path, _ = _train_tiny_ckpt(
+        tmp_path, name="rag_run", loop_count=1, max_seq=256, steps=2
+    )
+    model, bpe, cfg, step, _, device, device_name = load_orbit_lm_checkpoint(
+        ckpt_path=ckpt_path, tokenizer_path=tok_path, cpu=True
+    )
+
+    corpus_path = tmp_path / "corpus.jsonl"
+    corpus_path.write_text(
+        json.dumps({"text": "Background note on solar arrays and voltage curves."})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Un-gated Hard-RAG stress test.
+    ungated = eval_rag_stress(
+        model=model,
+        bpe=bpe,
+        cfg=cfg,
+        device=device,
+        corpus_path=corpus_path,
+        n_matched=2,
+        n_paraphrase=2,
+        n_abstention=2,
+        rag_seed=20260301,
+        abstention_answer="Unknown",
+        retrieval_gate=False,
+        max_new_tokens=4,
+    )
+    assert ungated["retrieval_gate"] is False
+    assert ungated["bank_facts"] == 4
+    assert ungated["corpus_distractor_chunks"] == 1
+    assert ungated["items_evaluated"] == 6
+    assert ungated["overall"]["items"] == 6
+    assert set(ungated["by_slice"].keys()) == {
+        "matched_unseen",
+        "paraphrase_unseen",
+        "missing_abstention",
+    }
+    assert ungated["by_slice"]["matched_unseen"]["retrieval_hits"] == 2
+    assert ungated["by_slice"]["missing_abstention"]["retrieval_misses"] == 0
+    assert (
+        "distractor_hallucinations" in ungated["by_slice"]["missing_abstention"]
+        and "distractor_wilson_ci_95_pct" in ungated["by_slice"]["missing_abstention"]
+    )
+
+    # Gated Hard-RAG stress test must mark missing entities as misses.
+    gated = eval_rag_stress(
+        model=model,
+        bpe=bpe,
+        cfg=cfg,
+        device=device,
+        corpus_path=corpus_path,
+        n_matched=2,
+        n_paraphrase=2,
+        n_abstention=2,
+        rag_seed=20260301,
+        abstention_answer="Unknown",
+        retrieval_gate=True,
+        max_new_tokens=4,
+    )
+    assert gated["retrieval_gate"] is True
+    assert gated["by_slice"]["missing_abstention"]["retrieval_misses"] == 2
+    assert gated["by_slice"]["missing_abstention"]["retrieval_miss_pct"] == 100.0
+
+    # Locked corpus path must fail closed.
+    locked = tmp_path / "locked.jsonl"
+    locked.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        eval_rag_stress(
+            model=model,
+            bpe=bpe,
+            cfg=cfg,
+            device=device,
+            corpus_path=locked,
+            n_matched=1,
+            n_paraphrase=0,
+            n_abstention=1,
+            rag_seed=20260301,
+            abstention_answer="Unknown",
+            retrieval_gate=False,
+            max_new_tokens=2,
+        )
+
+    # Interactive chat REPL smoke test with scripted inputs.
+    prompts = iter(["What about solar arrays?", "quit"])
+    outputs: list[str] = []
+    turns = run_rag_chat(
+        model=model,
+        bpe=bpe,
+        cfg=cfg,
+        device=device,
+        device_name=device_name,
+        ckpt_step=step,
+        corpus_path=corpus_path,
+        include_synthetic_facts=False,
+        fact_seed=1,
+        n_seen_facts=0,
+        n_unseen_facts=0,
+        mem_len=24,
+        retrieval_gate=True,
+        max_new_tokens=4,
+        temperature=0.0,
+        input_fn=lambda _: next(prompts),
+        output_fn=outputs.append,
+    )
+    assert turns == 1
+    assert any(line.startswith("Kestrel> ") and "[hit=" in line for line in outputs)
