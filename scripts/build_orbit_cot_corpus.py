@@ -16,10 +16,12 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
+import itertools
 import json
 import random
 import shutil
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -52,6 +54,16 @@ class SourceSpec:
 
 
 VERIFIED_SOURCES: dict[str, SourceSpec] = {
+    "fineweb_edu": SourceSpec(
+        name="fineweb_edu",
+        repo="HuggingFaceFW/fineweb-edu",
+        config="sample-10BT",
+        split="train",
+        license="odc-by",
+        url="https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu",
+        date_verified=DATE_VERIFIED,
+        formatter="text",
+    ),
     "finemath_4plus": SourceSpec(
         name="finemath_4plus",
         repo="HuggingFaceTB/finemath",
@@ -218,16 +230,54 @@ def parse_source_budget(raw: str) -> tuple[str, int]:
     return name, budget
 
 
+def parse_skip_docs(entries: list[str] | None) -> dict[str, int]:
+    """Parse repeatable SOURCE=N --skip-docs arguments with strict validation."""
+    skip_map: dict[str, int] = {}
+    for raw in entries or []:
+        if "=" not in raw:
+            raise ValueError(f"Expected SOURCE=N for --skip-docs, got {raw!r}")
+        name, count_str = raw.split("=", 1)
+        name = name.strip()
+        if name not in VERIFIED_SOURCES:
+            raise ValueError(
+                f"Unknown source {name!r} in --skip-docs; allowed: {sorted(VERIFIED_SOURCES)}"
+            )
+        if name in skip_map:
+            raise ValueError(f"Duplicate --skip-docs entry for source {name!r}")
+        count = int(count_str.replace("_", "").strip())
+        if count < 0:
+            raise ValueError(f"Skip count must be >= 0 for {name!r}, got {count}")
+        skip_map[name] = count
+    return skip_map
+
+
+def iter_after_skip(dataset: Iterable[Any], skip_docs: int) -> Iterable[Any]:
+    """Yield raw dataset rows after skipping the first ``skip_docs`` documents."""
+    if skip_docs < 0:
+        raise ValueError(f"skip_docs must be >= 0, got {skip_docs}")
+    if skip_docs == 0:
+        return dataset
+    skip_fn = getattr(dataset, "skip", None)
+    if callable(skip_fn):
+        return skip_fn(skip_docs)
+    return itertools.islice(iter(dataset), skip_docs, None)
+
+
 def mix_token_arrays_shuffled(
     source_bins: dict[str, Path],
     out_path: Path,
     *,
     block_size: int = 2048,
     seed: int = 20260402,
+    max_tokens_per_shard: int | None = None,
 ) -> dict[str, Any]:
-    """Shuffle fixed-size blocks from per-source uint16 .bin files into one train.bin."""
+    """Shuffle fixed-size blocks from per-source uint16 .bin files into train.bin or shards."""
     if block_size < 64:
         raise ValueError(f"block_size must be >= 64, got {block_size}")
+    if max_tokens_per_shard is not None and max_tokens_per_shard <= 0:
+        raise ValueError(
+            f"max_tokens_per_shard must be > 0, got {max_tokens_per_shard}"
+        )
     mmaps: dict[str, np.memmap] = {}
     blocks: list[tuple[str, int]] = []
     source_counts: dict[str, int] = {}
@@ -253,21 +303,95 @@ def mix_token_arrays_shuffled(
     rng = random.Random(seed)
     rng.shuffle(blocks)
 
-    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    if max_tokens_per_shard is None:
+        tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+        total_tokens = 0
+        with tmp_path.open("wb") as handle:
+            for name, bi in blocks:
+                start = bi * block_size
+                chunk = np.asarray(
+                    mmaps[name][start : start + block_size], dtype=np.uint16
+                )
+                handle.write(chunk.tobytes())
+                total_tokens += block_size
+        tmp_path.replace(out_path)
+        return {
+            "total_tokens": total_tokens,
+            "block_size": block_size,
+            "total_blocks": len(blocks),
+            "tokens_by_source": source_counts,
+            "seed": seed,
+        }
+
+    out_path.mkdir(parents=True, exist_ok=True)
+    shards_meta: list[dict[str, Any]] = []
     total_tokens = 0
-    with tmp_path.open("wb") as handle:
+    shard_idx = 0
+    shard_tokens = 0
+    shard_digest = hashlib.sha256()
+    shard_tmp: Path | None = None
+    shard_final: Path | None = None
+    shard_handle: Any = None
+
+    def _open_shard(idx: int) -> None:
+        nonlocal shard_tokens, shard_digest, shard_tmp, shard_final, shard_handle
+        shard_name = f"shard_{idx:04d}.bin"
+        shard_final = out_path / shard_name
+        shard_tmp = out_path / f"{shard_name}.tmp"
+        shard_handle = shard_tmp.open("wb")
+        shard_tokens = 0
+        shard_digest = hashlib.sha256()
+
+    def _close_shard() -> None:
+        nonlocal shard_handle, shard_tmp, shard_final, shard_idx
+        if shard_handle is None:
+            return
+        shard_handle.close()
+        shard_handle = None
+        assert shard_tmp is not None and shard_final is not None
+        shard_tmp.replace(shard_final)
+        shards_meta.append(
+            {
+                "path": f"{out_path.name}/{shard_final.name}",
+                "tokens": shard_tokens,
+                "bytes": shard_tokens * 2,
+                "sha256": shard_digest.hexdigest(),
+            }
+        )
+        shard_idx += 1
+
+    try:
         for name, bi in blocks:
             start = bi * block_size
             chunk = np.asarray(mmaps[name][start : start + block_size], dtype=np.uint16)
-            handle.write(chunk.tobytes())
-            total_tokens += block_size
-    tmp_path.replace(out_path)
+            offset = 0
+            while offset < len(chunk):
+                if shard_handle is None:
+                    _open_shard(shard_idx)
+                room = max_tokens_per_shard - shard_tokens
+                take = min(room, len(chunk) - offset)
+                raw_bytes = chunk[offset : offset + take].tobytes()
+                shard_handle.write(raw_bytes)
+                shard_digest.update(raw_bytes)
+                shard_tokens += take
+                total_tokens += take
+                offset += take
+                if shard_tokens >= max_tokens_per_shard:
+                    _close_shard()
+        _close_shard()
+    except BaseException:
+        if shard_handle is not None:
+            shard_handle.close()
+        raise
+
     return {
         "total_tokens": total_tokens,
         "block_size": block_size,
         "total_blocks": len(blocks),
         "tokens_by_source": source_counts,
         "seed": seed,
+        "max_tokens_per_shard": max_tokens_per_shard,
+        "shards": shards_meta,
     }
 
 
@@ -281,6 +405,7 @@ def _stream_source_to_bins(
     heldout_pct: float,
     excluded_prompts: set[str],
     max_heldout_tokens: int,
+    skip_docs: int = 0,
     log_every_docs: int = 5000,
 ) -> dict[str, Any]:
     from datasets import load_dataset
@@ -291,6 +416,7 @@ def _stream_source_to_bins(
         if spec.config
         else load_dataset(spec.repo, split=spec.split, streaming=True)
     )
+    ds = iter_after_skip(ds, skip_docs)
 
     train_tokens = 0
     heldout_tokens = 0
@@ -384,7 +510,7 @@ def _stream_source_to_bins(
         del row_iter, ds
         gc.collect()
 
-    return {
+    result = {
         "name": spec.name,
         "repo": spec.repo,
         "config": spec.config,
@@ -402,6 +528,9 @@ def _stream_source_to_bins(
         "train_bin_sha256": sha256_file(train_bin_out),
         "heldout_bin_sha256": sha256_file(heldout_bin_out),
     }
+    if skip_docs > 0:
+        result["skipped_docs"] = skip_docs
+    return result
 
 
 def _copy_local_prose_slice(
@@ -461,9 +590,16 @@ def main() -> None:
         help="SOURCE=TARGET_TRAIN_TOKENS (repeatable). Allowed: "
         + ", ".join(sorted(VERIFIED_SOURCES)),
     )
+    parser.add_argument(
+        "--skip-docs",
+        action="append",
+        default=[],
+        help="SOURCE=N (repeatable). Skip the first N raw documents from SOURCE.",
+    )
     parser.add_argument("--heldout-pct", type=float, default=2.0)
     parser.add_argument("--max-heldout-tokens-per-source", type=int, default=2_000_000)
     parser.add_argument("--block-size", type=int, default=2048)
+    parser.add_argument("--max-tokens-per-shard", type=int, default=None)
     parser.add_argument("--seed", type=int, default=20260402)
     parser.add_argument("--exclude-jsonl", type=Path, action="append", default=[])
     parser.add_argument("--keep-source-bins", action="store_true")
@@ -485,6 +621,11 @@ def main() -> None:
         )
 
     budgets = [parse_source_budget(raw) for raw in args.source]
+    skip_docs_map = parse_skip_docs(args.skip_docs)
+    if args.max_tokens_per_shard is not None and args.max_tokens_per_shard <= 0:
+        raise ValueError(
+            f"--max-tokens-per-shard must be > 0, got {args.max_tokens_per_shard}"
+        )
     if not budgets and args.local_prose_train is None:
         raise ValueError("Provide at least one --source or --local-prose-train")
 
@@ -554,6 +695,7 @@ def main() -> None:
             heldout_pct=args.heldout_pct,
             excluded_prompts=excluded_prompts,
             max_heldout_tokens=per_src_held_cap,
+            skip_docs=skip_docs_map.get(name, 0),
             log_every_docs=args.log_every_docs,
         )
         source_train_bins[name] = tr_bin
@@ -564,17 +706,27 @@ def main() -> None:
             flush=True,
         )
 
-    out_train_bin = args.out_dir / "train.bin"
-    mix_stats = mix_token_arrays_shuffled(
-        source_train_bins,
-        out_train_bin,
-        block_size=args.block_size,
-        seed=args.seed,
-    )
+    if args.max_tokens_per_shard is None:
+        out_train_bin = args.out_dir / "train.bin"
+        mix_stats = mix_token_arrays_shuffled(
+            source_train_bins,
+            out_train_bin,
+            block_size=args.block_size,
+            seed=args.seed,
+        )
+    else:
+        out_train_dir = args.out_dir / "train"
+        mix_stats = mix_token_arrays_shuffled(
+            source_train_bins,
+            out_train_dir,
+            block_size=args.block_size,
+            seed=args.seed,
+            max_tokens_per_shard=args.max_tokens_per_shard,
+        )
     if not args.keep_source_bins:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "builder": "build_orbit_cot_corpus.py",
         "date_verified": DATE_VERIFIED,
         "tokenizer_path": str(args.bpe_tokenizer),
@@ -584,17 +736,31 @@ def main() -> None:
         "exclude_files": exclude_manifest,
         "sources": sources_manifest,
         "mix": mix_stats,
-        "train_bin": str(out_train_bin),
-        "train_bin_sha256": sha256_file(out_train_bin),
-        "train_bin_bytes": out_train_bin.stat().st_size,
     }
+    if args.max_tokens_per_shard is None:
+        out_train_bin = args.out_dir / "train.bin"
+        manifest["train_bin"] = str(out_train_bin)
+        manifest["train_bin_sha256"] = sha256_file(out_train_bin)
+        manifest["train_bin_bytes"] = out_train_bin.stat().st_size
+        summary_target = (
+            f"{out_train_bin} ({mix_stats['total_tokens']} tokens, "
+            f"sha256={manifest['train_bin_sha256'][:12]})"
+        )
+    else:
+        shards_meta = mix_stats["shards"]
+        manifest["train_dir"] = str(args.out_dir / "train")
+        manifest["max_tokens_per_shard"] = args.max_tokens_per_shard
+        manifest["shards"] = shards_meta
+        manifest["total_tokens"] = mix_stats["total_tokens"]
+        manifest["total_bytes"] = sum(int(s["bytes"]) for s in shards_meta)
+        summary_target = (
+            f"{manifest['train_dir']} ({len(shards_meta)} shards, "
+            f"{mix_stats['total_tokens']} tokens)"
+        )
+
     manifest_path = args.out_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(
-        f"Wrote {out_train_bin} ({mix_stats['total_tokens']} tokens, "
-        f"sha256={manifest['train_bin_sha256'][:12]}) and {manifest_path}",
-        flush=True,
-    )
+    print(f"Wrote {summary_target} and {manifest_path}", flush=True)
 
 
 if __name__ == "__main__":
