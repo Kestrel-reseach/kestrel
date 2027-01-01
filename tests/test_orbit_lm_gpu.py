@@ -239,3 +239,189 @@ def test_save_resume_exact_config_guard_and_smoke_run(tmp_path: Path) -> None:
         cfg=cfg_t,
     )
     assert Path(side["path"]).is_file()
+
+
+def test_init_from_weights_only_fresh_lr_and_guards(tmp_path: Path) -> None:
+    data_a = tmp_path / "corpus_a.bin"
+    data_b = tmp_path / "corpus_b.bin"
+    rng = np.random.default_rng(19)
+    _write_uint16(data_a, rng.integers(0, 256, size=500, dtype=np.uint16))
+    _write_uint16(data_b, rng.integers(0, 256, size=500, dtype=np.uint16))
+
+    base_dir = tmp_path / "base"
+    s_base = run_gpu_training(
+        preset="tiny",
+        loop_count=1,
+        max_seq=32,
+        rope_theta=10000.0,
+        train_bins=[data_a],
+        heldout_specs=[],
+        out_dir=base_dir,
+        steps=2,
+        batch_size=2,
+        grad_accum=1,
+        learning_rate=1e-3,
+        min_lr_ratio=0.1,
+        warmup_steps=1,
+        weight_decay=0.1,
+        grad_clip=1.0,
+        seed=9,
+        dtype_name="fp32",
+        grad_checkpoint=False,
+        adamw8bit=False,
+        use_compile=False,
+        log_every=1,
+        eval_every=0,
+        eval_batches=1,
+        ckpt_every=0,
+        warmup_bench_steps=1,
+        peak_tflops=None,
+        resume_path=None,
+    )
+    base_ckpt = base_dir / "ckpt_final.pt"
+
+    # Mutually exclusive with --resume.
+    with pytest.raises(ValueError, match="at most one"):
+        run_gpu_training(
+            preset="tiny",
+            loop_count=1,
+            max_seq=32,
+            rope_theta=10000.0,
+            train_bins=[data_b],
+            heldout_specs=[],
+            out_dir=tmp_path / "bad_both",
+            steps=2,
+            batch_size=2,
+            grad_accum=1,
+            learning_rate=5e-4,
+            min_lr_ratio=0.1,
+            warmup_steps=2,
+            weight_decay=0.1,
+            grad_clip=1.0,
+            seed=10,
+            dtype_name="fp32",
+            grad_checkpoint=False,
+            adamw8bit=False,
+            use_compile=False,
+            log_every=1,
+            eval_every=0,
+            eval_batches=1,
+            ckpt_every=0,
+            warmup_bench_steps=1,
+            peak_tflops=None,
+            resume_path=base_ckpt,
+            init_from_path=base_ckpt,
+        )
+
+    # Config mismatch must fail closed.
+    with pytest.raises(ValueError, match="config_hash mismatch"):
+        run_gpu_training(
+            preset="tiny",
+            loop_count=2,
+            max_seq=32,
+            rope_theta=10000.0,
+            train_bins=[data_b],
+            heldout_specs=[],
+            out_dir=tmp_path / "bad_cfg",
+            steps=2,
+            batch_size=2,
+            grad_accum=1,
+            learning_rate=5e-4,
+            min_lr_ratio=0.1,
+            warmup_steps=2,
+            weight_decay=0.1,
+            grad_clip=1.0,
+            seed=10,
+            dtype_name="fp32",
+            grad_checkpoint=False,
+            adamw8bit=False,
+            use_compile=False,
+            log_every=1,
+            eval_every=0,
+            eval_batches=1,
+            ckpt_every=0,
+            warmup_bench_steps=1,
+            peak_tflops=None,
+            resume_path=None,
+            init_from_path=base_ckpt,
+        )
+
+    # Valid continued pretraining: starts at step=1, fresh warmup LR, cumulative tokens_seen.
+    cont_dir = tmp_path / "cont"
+    s_cont = run_gpu_training(
+        preset="tiny",
+        loop_count=1,
+        max_seq=32,
+        rope_theta=10000.0,
+        train_bins=[data_b],
+        heldout_specs=[],
+        out_dir=cont_dir,
+        steps=4,
+        batch_size=2,
+        grad_accum=1,
+        learning_rate=5e-4,
+        min_lr_ratio=0.1,
+        warmup_steps=2,
+        weight_decay=0.1,
+        grad_clip=1.0,
+        seed=10,
+        dtype_name="fp32",
+        grad_checkpoint=False,
+        adamw8bit=False,
+        use_compile=False,
+        log_every=1,
+        eval_every=0,
+        eval_batches=1,
+        ckpt_every=0,
+        warmup_bench_steps=1,
+        peak_tflops=None,
+        resume_path=None,
+        init_from_path=base_ckpt,
+        stop_at_step=2,
+    )
+    assert s_cont["start_step"] == 1
+    assert s_cont["final_step"] == 2
+    assert s_cont["stop_at_step"] == 2
+    assert s_cont["init_from_step"] == s_base["final_step"]
+    assert s_cont["init_from_tokens_seen"] == s_base["tokens_seen"]
+    assert s_cont["session_tokens"] == 2 * 2 * 32
+    assert s_cont["tokens_seen"] == s_base["tokens_seen"] + s_cont["session_tokens"]
+    expected_lr1 = cosine_lr_schedule(
+        0, max_steps=4, peak_lr=5e-4, min_lr_ratio=0.1, warmup_steps=2
+    )
+    assert abs(s_cont["history"][0]["lr"] - round(expected_lr1, 8)) < 1e-9
+
+    # Subsequent --resume must continue cleanly from step 3 -> 4 with cumulative tokens_seen.
+    s_cont2 = run_gpu_training(
+        preset="tiny",
+        loop_count=1,
+        max_seq=32,
+        rope_theta=10000.0,
+        train_bins=[data_b],
+        heldout_specs=[],
+        out_dir=tmp_path / "cont2",
+        steps=4,
+        batch_size=2,
+        grad_accum=1,
+        learning_rate=5e-4,
+        min_lr_ratio=0.1,
+        warmup_steps=2,
+        weight_decay=0.1,
+        grad_clip=1.0,
+        seed=10,
+        dtype_name="fp32",
+        grad_checkpoint=False,
+        adamw8bit=False,
+        use_compile=False,
+        log_every=1,
+        eval_every=0,
+        eval_batches=1,
+        ckpt_every=0,
+        warmup_bench_steps=1,
+        peak_tflops=None,
+        resume_path=cont_dir / "ckpt_final.pt",
+        stop_at_step=4,
+    )
+    assert s_cont2["start_step"] == 3
+    assert s_cont2["final_step"] == 4
+    assert s_cont2["tokens_seen"] == s_base["tokens_seen"] + 4 * 2 * 32
